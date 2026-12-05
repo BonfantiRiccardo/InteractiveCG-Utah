@@ -1,5 +1,3 @@
-const int MAX_LIGHTS = 8;       // matches scene.h
-
 struct Light {
     vec4 position;      // xyz: position and w = 1, or for a directional light the direction toward it and w = 0
     vec4 direction;     // xyz: direction of a spot light, w: cosine of its half angle (-2: not a spot light)
@@ -7,9 +5,12 @@ struct Light {
 };
 
 layout(std140, binding = BLOCK_LIGHTS) uniform Lights {
-    uint  lightCount;
-    float ambient;      // scale of the light of the capture
-    Light light[MAX_LIGHTS];
+    Light light;            // the only light, if hasLight is not 0
+    uint  hasLight;
+    float ambient;          // scale of the light of the capture
+    uint  hasLightMaps;     // the light casts shadows through the light maps of shadow.glsl
+    float lightBias;        // distance that a point moves toward the light before a lookup, divided by its w
+    mat4  lightMapMatrix;   // world space to light map coordinates: xy and depth in [0, 1] after the division by w
 };
 
 // Irradiance from one light at a point, relative to the sky of the capture. Also returns l, the direction toward the light.

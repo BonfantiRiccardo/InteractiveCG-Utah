@@ -25,15 +25,27 @@ enum Binding { BIND_POSITIONS, BIND_COVARIANCES, BIND_SH, BIND_RECORDS, BIND_OFF
 enum Indirect { INDIRECT_SORT = 0, INDIRECT_RANGES = 3, INDIRECT_DRAW = 6, INDIRECT_SIZE = 10 };
 
 // Texture units, image units and uniform blocks, as in shaders/common.glsl.
-enum TextureUnit { UNIT_IMAGE, UNIT_OTHER_IMAGE, UNIT_MESH_COLOR, UNIT_MESH_INFO, UNIT_SURFACE };
-enum ImageUnit { IMAGE_COLOR, IMAGE_SURFACE };
+enum TextureUnit { UNIT_IMAGE, UNIT_OTHER_IMAGE, UNIT_MESH_COLOR, UNIT_MESH_INFO, UNIT_SURFACE, UNIT_LIGHT_DEPTH,
+                   UNIT_LIGHT_TRANSMITTANCE, UNIT_LIGHT_DEPTH_VALUES, UNIT_REFERENCE_TRANSMITTANCE };
+enum ImageUnit { IMAGE_COLOR, IMAGE_SURFACE, IMAGE_HASHED, IMAGE_TRANSMITTANCE };
 enum UniformBlock { BLOCK_LIGHTS };
 
-enum Pass { PASS_MESHES, PASS_PREPROCESS, PASS_SCAN, PASS_DUPLICATE, PASS_SORT, PASS_RANGES, PASS_RENDER, PASS_COUNT };
-const char* PASS_NAMES[PASS_COUNT] = { "meshes", "preprocess", "scan", "duplicate", "sort", "ranges", "render" };
+enum Pass { PASS_LIGHT_DEPTH, PASS_LIGHT_SPLATS, PASS_MESHES, PASS_PREPROCESS, PASS_SCAN, PASS_DUPLICATE, PASS_SORT,
+            PASS_RANGES, PASS_RENDER, PASS_COUNT };
+const char* PASS_NAMES[PASS_COUNT] = { "light depth", "light splats", "meshes", "preprocess", "scan", "duplicate", "sort",
+                                       "ranges", "render" };
 
-// Debug views, in the order of shaders/common.glsl.
-enum DebugView { VIEW_IMAGE, VIEW_TILE_LOAD, VIEW_DIFFERENCE, VIEW_NORMALS, VIEW_FLATNESS, VIEW_LIGHT, VIEW_DEPTH, VIEW_COUNT };
+// Debug views, in the order of shaders/common.glsl. The views from VIEW_LIGHT_DEPTH on show the light maps.
+enum DebugView { VIEW_IMAGE, VIEW_TILE_LOAD, VIEW_DIFFERENCE, VIEW_NORMALS, VIEW_FLATNESS, VIEW_LIGHT, VIEW_DEPTH,
+                 VIEW_SHADOW_MASK, VIEW_LIGHT_DEPTH, VIEW_TRANSMITTANCE, VIEW_TRANSMITTANCE_ERROR, VIEW_COUNT };
+
+// How the meshes shadow the splats: not at all, with one lookup per splat at its mean (R0), per pixel at the visible
+// surface (R1), or per splat and pixel at the peak of the splat along the pixel's ray (R2). As in shaders/common.glsl.
+enum Receivers { RECEIVERS_OFF, RECEIVERS_SPLAT, RECEIVERS_PIXEL, RECEIVERS_SPLAT_PIXEL, RECEIVERS_COUNT };
+
+// How the splats shadow the meshes: not at all, through the translucent map (each splat lets 1 - alpha of the light
+// through), alpha clip (opaque where alpha reaches a threshold) or hashed shadows (the mean of many binary maps).
+enum Casters { CASTERS_OFF, CASTERS_TRANSLUCENT, CASTERS_CLIP, CASTERS_HASHED, CASTERS_COUNT };
 
 // A view of the scene. focal is the focal length in pixels for a perspective camera, and the number of pixels per world
 // unit for an orthographic one.
@@ -52,12 +64,19 @@ struct RenderOptions {
     bool  tightBounds = true;       // box where alpha >= 1/255, instead of the 3 sigma square of 3DGS
     bool  peakDepth = true;         // compare splats with meshes at their peak along the pixel ray, not at their center
     bool  computeColor = true;      // false when a view needs only the footprints and depths of the splats
+    int   receivers = RECEIVERS_SPLAT;  // how the meshes shadow the splats. R1 and R2 need the tile renderer
+    int   casters = CASTERS_TRANSLUCENT;    // how the splats shadow the meshes
+    float isoThreshold = 0.5f;      // the visible surface of the splats is where the transmittance falls below this
+    float shadowBias = 2;           // texels that a point moves toward the light before a lookup, and a splat away from it
+    float clipThreshold = 0.4f;     // alpha clip: a splat is opaque where alpha reaches this
+    float hashedSamples = 16;       // hashed shadows: number of binary maps, 1 to 64, rounded where it is used
     int   debugView = VIEW_IMAGE;
     int   selectedId = 0;           // id of the object to outline (index + 1), 0 for none
     float depthRange = 1;           // depth shown as red in the depth view
+    cy::Vec2f lightDepthRange = cy::Vec2f(0, 1);    // map depths shown as blue and red in the light depth view
 };
 
-// The images and tile ranges of one view, sized for it: the screen, and in later steps the views from the lights.
+// The images and tile ranges of one view, sized for it: the screen, and in later steps the views from the light.
 struct RenderTarget {
     int    width = 0, height = 0, tilesX = 0, tilesY = 0;
     GLuint tileRangeBuffer = 0;                 // first pair and one past the last pair of each tile
@@ -68,14 +87,15 @@ struct RenderTarget {
 };
 
 // Pinhole camera at position looking at target, with the vertical field of view fovY for an image of width x height.
-Camera perspectiveCamera(cy::Vec3f position, cy::Vec3f target, cy::Vec3f up, float fovY, int width, int height, float zFar) {
+Camera perspectiveCamera(cy::Vec3f position, cy::Vec3f target, cy::Vec3f up, float fovY, int width, int height, float zFar,
+                         float zNear = Z_NEAR) {
     Camera camera;
     camera.view = cy::Matrix4f::View(position, target, up);
     camera.position = position;
     camera.focal = 0.5f * height / std::tan(0.5f * fovY);
-    camera.zNear = Z_NEAR;
+    camera.zNear = zNear;
     camera.zFar = zFar;
-    camera.projection = cy::Matrix4f::Perspective(fovY, (float)width / height, Z_NEAR, zFar);
+    camera.projection = cy::Matrix4f::Perspective(fovY, (float)width / height, zNear, zFar);
     return camera;
 }
 
@@ -118,11 +138,14 @@ GLuint scanLevelBuffer[3];                              // block sums of the pre
 GLuint finalImage = 0, finalFramebuffer;                // the screen image after the debug view, copied to the window
 
 cy::GLSLProgram preprocessProgram, scanReduceProgram, scanDownProgram, setupProgram, duplicateProgram, sortHistogramProgram,
-                sortScatterProgram, tileRangesProgram, tileRenderProgram, quadProgram, presentProgram, meshProgram;
+                sortScatterProgram, tileRangesProgram, quadProgram, presentProgram, meshProgram, depthProgram,
+                translucentProgram, hashedProgram, hashedMeanProgram;
+cy::GLSLProgram tileRenderPrograms[RECEIVERS_COUNT];    // the tile renderer compiled for each receiver mode
 
 GLuint passQuery[PASS_COUNT];       // GPU timer of each pass
 bool   passTimed[PASS_COUNT];       // the timer ran since its result was last read
 double passMs[PASS_COUNT];          // smoothed GPU time of each pass
+int    passDepth = 0;               // passes open inside each other. Only the outermost one is timed
 int    frameIndex = 0;
 bool   timingEnabled = true;
 
@@ -139,47 +162,50 @@ void allocateBuffer(GLuint buffer, size_t bytes, const void* data = nullptr) {
     gpuBytes += bytes - oldBytes;
 }
 
-// Runs the bound compute program and makes its results visible to the passes that follow.
-void dispatch(GLuint groupsX, GLuint groupsY = 1) {
+// Runs a compute program and makes its results visible to the passes that follow.
+void dispatch(cy::GLSLProgram& program, GLuint groupsX, GLuint groupsY = 1) {
+    program.Bind();
     glDispatchCompute(groupsX, groupsY, 1);
     glMemoryBarrier(GL_ALL_BARRIER_BITS);
 }
 
 // Same as dispatch, but the group count comes from a command in the indirect buffer.
-void dispatchIndirect(Indirect command) {
+void dispatchIndirect(cy::GLSLProgram& program, Indirect command) {
+    program.Bind();
     glDispatchComputeIndirect(command * sizeof(GLuint));
     glMemoryBarrier(GL_ALL_BARRIER_BITS);
 }
 
-// Starts the GPU timer of a pass.
+// Starts the GPU timer of a pass. A pass inside another pass counts toward the outer one.
 void beginPass(Pass pass) {
-    if (!timingEnabled) return;
+    if (passDepth++ > 0 || !timingEnabled) return;
     glBeginQuery(GL_TIME_ELAPSED, passQuery[pass]);
     passTimed[pass] = true;
 }
 
 // Stops the GPU timer of the current pass.
 void endPass() {
-    if (timingEnabled) glEndQuery(GL_TIME_ELAPSED);
+    if (--passDepth == 0 && timingEnabled) glEndQuery(GL_TIME_ELAPSED);
 }
 
 // Reads and smooths the GPU timers of the passes that ran in the previous frame. This waits until that frame is finished.
-// A pass that did not run keeps its last time.
+// A pass that did not run keeps its last time. The light passes run only when the maps are rebuilt, so they are not smoothed.
 void updateTimers() {
     for (int pass = 0; pass < PASS_COUNT; pass++) {
         if (!passTimed[pass]) continue;
         GLuint64 nanoseconds = 0;
         glGetQueryObjectui64v(passQuery[pass], GL_QUERY_RESULT, &nanoseconds);
-        passMs[pass] += 0.1 * (nanoseconds * 1e-6 - passMs[pass]);
+        double ms = nanoseconds * 1e-6;
+        passMs[pass] = pass <= PASS_LIGHT_SPLATS ? ms : passMs[pass] + 0.1 * (ms - passMs[pass]);
         passTimed[pass] = false;
     }
 }
 
-// Compiles a compute shader file into a program.
-bool buildCompute(cy::GLSLProgram& program, const char* file) {
+// Compiles a compute shader file into a program. A file without a #version line gets it from header, with its defines.
+bool buildCompute(cy::GLSLProgram& program, const char* file, const char* header = nullptr) {
     cy::GLSLShader shader;
-    if (!shader.CompileFileEx(file, GL_COMPUTE_SHADER)) {
-        std::cerr << "Cannot compile " << file << std::endl;
+    if (!(header ? shader.CompileFileEx(file, GL_COMPUTE_SHADER, header) : shader.CompileFileEx(file, GL_COMPUTE_SHADER))) {
+        std::cerr << "Cannot compile " << file << (header ? std::string(" after:\n") + header : "") << std::endl;
         return false;
     }
     program.CreateProgram();
@@ -194,12 +220,19 @@ bool buildPrograms() {
         { &scanDownProgram, "shaders/scan_down.comp" },          { &setupProgram, "shaders/setup.comp" },
         { &duplicateProgram, "shaders/duplicate.comp" },         { &sortHistogramProgram, "shaders/sort_histogram.comp" },
         { &sortScatterProgram, "shaders/sort_scatter.comp" },    { &tileRangesProgram, "shaders/tile_ranges.comp" },
-        { &tileRenderProgram, "shaders/tile_render.comp" } };
+        { &hashedMeanProgram, "shaders/hashed_mean.comp" } };
     bool ok = true;
     for (auto& entry : compute) ok = buildCompute(*entry.program, entry.file) && ok;
+    for (int mode = 0; mode < RECEIVERS_COUNT; mode++) {
+        std::string header = "#version 460 core\n#define RECEIVERS " + std::to_string(mode) + "\n";
+        ok = buildCompute(tileRenderPrograms[mode], "shaders/tile_render.comp", header.c_str()) && ok;
+    }
     ok = quadProgram.BuildFilesEx("shaders/quad.vert", "shaders/quad.frag") && ok;
     ok = presentProgram.BuildFilesEx("shaders/present.vert", "shaders/present.frag") && ok;
     ok = meshProgram.BuildFilesEx("shaders/mesh.vert", "shaders/mesh.frag") && ok;
+    ok = depthProgram.BuildFilesEx("shaders/mesh.vert", "shaders/depth.frag") && ok;
+    ok = translucentProgram.BuildFilesEx("shaders/translucent.vert", "shaders/translucent.frag") && ok;
+    ok = hashedProgram.BuildFilesEx("shaders/translucent.vert", "shaders/hashed.frag") && ok;
     return ok;
 }
 
@@ -317,14 +350,14 @@ void gpuScan(GLuint buffer, GLuint count) {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_SCAN_DATA, levelBuffer[top]);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_SCAN_SUMS, levelBuffer[top + 1]);
         scanReduceProgram["count"] = levelCount[top];
-        dispatch(groups(levelCount[top + 1], 64));
+        dispatch(scanReduceProgram, groups(levelCount[top + 1], 64));
     }
     for (int level = top; level >= 0; level--) {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_SCAN_DATA, levelBuffer[level]);
         if (level < top) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_SCAN_SUMS, levelBuffer[level + 1]);
         scanDownProgram["count"] = levelCount[level];
         scanDownProgram["hasParent"] = int(level < top);
-        dispatch(groups(groups(levelCount[level], SCAN_BLOCK), 64));
+        dispatch(scanDownProgram, groups(groups(levelCount[level], SCAN_BLOCK), 64));
     }
 }
 
@@ -342,28 +375,23 @@ void gpuSort() {
         glClearNamedBufferData(histogramBuffer, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
         sortHistogramProgram["shift"] = 8 * pass;
         sortHistogramProgram["maxBlocks"] = maxSortBlocks;
-        dispatchIndirect(INDIRECT_SORT);
+        dispatchIndirect(sortHistogramProgram, INDIRECT_SORT);
 
         gpuScan(histogramBuffer, 256 * maxSortBlocks);  //Histogram prefix sum: the start of each digit in each block
 
         // Set the digit shift and the number of blocks, and run the scatter pass.
         sortScatterProgram["shift"] = 8 * pass;
         sortScatterProgram["maxBlocks"] = maxSortBlocks;
-        dispatchIndirect(INDIRECT_SORT);
+        dispatchIndirect(sortScatterProgram, INDIRECT_SORT);
     }
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_KEYS, keyBuffer[0]);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_VALUES, valueBuffer[0]);
 }
 
-// Copies the lights of the scene to the uniform block of the shaders. Call it at the start of every frame.
-void uploadLights() {
-    LightBlock lights = packLights();
-    glNamedBufferSubData(lightBuffer, 0, sizeof(lights), &lights);
-}
-
-// Draws the shapes of the objects with the given program. Shadow passes leave out the shapes of the lights,
-// which would otherwise block their own light.
+// Draws the shapes of the objects with the given program. Shadow passes leave out the shape of the light,
+// which would otherwise block its own light.
 void drawObjects(cy::GLSLProgram& program, bool lightShapes) {
+    program.Bind();
     for (int i = 0; i < (int)objects.size(); i++) {
         const SceneObject& object = objects[i];
         bool isLight = object.type != OBJECT_MESH;
@@ -396,12 +424,12 @@ void renderMeshes(const Camera& camera, const RenderTarget& target, cy::Vec3f up
     endPass();
 }
 
-// Renders the splats of a view over its meshes, into the tile image (compute tile renderer) or the quad image (instanced quads).
-void renderSplats(const Camera& camera, const RenderTarget& target, const RenderOptions& options) {
-    int tileBits = 1;
-    while ((1 << tileBits) < target.tilesX * target.tilesY) tileBits++;
+// Projects the splats of a view and writes their pairs, not yet sorted: one for each tile that a splat touches, or one
+// for each visible splat for the quads. Returns the number of low key bits that hold the depth.
+int projectSplats(const Camera& camera, int width, int height, const RenderOptions& options) {
+    int tilesX = groups(width, TILE_SIZE), tiles = tilesX * groups(height, TILE_SIZE), tileBits = 1;
+    while ((1 << tileBits) < tiles) tileBits++;
     int depthBits = std::min(32 - tileBits, 24);    // a float code keeps 24 bits
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_TILE_RANGES, target.tileRangeBuffer);
 
     // run preprocess pass to compute the splat pairs and their tight bounds
     beginPass(PASS_PREPROCESS);
@@ -409,15 +437,16 @@ void renderSplats(const Camera& camera, const RenderTarget& target, const Render
     preprocessProgram["view"] = camera.view;
     preprocessProgram["eye"] = eyeOf(camera);
     preprocessProgram["orthographic"] = (int)camera.orthographic;
-    preprocessProgram["viewport"].Set(target.width, target.height);
+    preprocessProgram["viewport"].Set(width, height);
     preprocessProgram["focal"] = camera.focal;
     preprocessProgram["zNear"] = camera.zNear;
     preprocessProgram["tightBounds"] = (int)options.tightBounds;
     preprocessProgram["tileMode"] = (int)options.useTiles;
     preprocessProgram["computeColor"] = (int)options.computeColor;
-    preprocessProgram["relight"] = int(lightCount() > 0 || ambient != 1);
+    preprocessProgram["relight"] = int(lightIndex() >= 0 || ambient != 1);
+    preprocessProgram["receivers"] = options.receivers;
     preprocessProgram["debugView"] = options.debugView;
-    dispatch(groups(splatCount, 256));
+    dispatch(preprocessProgram, groups(splatCount, 256));
     endPass();
 
     // run scan pass to compute the prefix sum of the splat pairs
@@ -425,21 +454,30 @@ void renderSplats(const Camera& camera, const RenderTarget& target, const Render
     gpuScan(offsetBuffer, splatCount);
     setupProgram["splatCount"] = (GLuint)splatCount;
     setupProgram["capacity"] = pairCapacity;
-    dispatch(1);
+    dispatch(setupProgram, 1);
     endPass();
 
     // run duplicate pass to copy the splat pairs into the sort buffers
     beginPass(PASS_DUPLICATE);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_KEYS, keyBuffer[0]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_VALUES, valueBuffer[0]);
     duplicateProgram["splatCount"] = (GLuint)splatCount;
-    duplicateProgram["viewport"].Set(target.width, target.height);
-    duplicateProgram["tilesX"] = target.tilesX;
+    duplicateProgram["viewport"].Set(width, height);
+    duplicateProgram["tilesX"] = tilesX;
     duplicateProgram["depthBits"] = depthBits;
     duplicateProgram["zNear"] = camera.zNear;
     duplicateProgram["zFar"] = camera.zFar;
     duplicateProgram["tileMode"] = (int)options.useTiles;
     duplicateProgram["capacity"] = pairCapacity;
-    dispatch(groups(splatCount, 256));
+    dispatch(duplicateProgram, groups(splatCount, 256));
     endPass();
+    return depthBits;
+}
+
+// Renders the splats of a view over its meshes, into the tile image (compute tile renderer) or the quad image (instanced quads).
+void renderSplats(const Camera& camera, const RenderTarget& target, const RenderOptions& options) {
+    int depthBits = projectSplats(camera, target.width, target.height, options);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_TILE_RANGES, target.tileRangeBuffer);
 
     // run sort pass to sort the splat pairs by depth
     beginPass(PASS_SORT);
@@ -451,7 +489,7 @@ void renderSplats(const Camera& camera, const RenderTarget& target, const Render
     if (options.useTiles) {
         glClearNamedBufferData(target.tileRangeBuffer, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
         tileRangesProgram["depthBits"] = depthBits;
-        dispatchIndirect(INDIRECT_RANGES);
+        dispatchIndirect(tileRangesProgram, INDIRECT_RANGES);
     }
     endPass();
 
@@ -462,10 +500,15 @@ void renderSplats(const Camera& camera, const RenderTarget& target, const Render
     if (options.useTiles) {
         glBindImageTexture(IMAGE_COLOR, target.tileImage, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
         glBindImageTexture(IMAGE_SURFACE, target.surfaceImage, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
-        tileRenderProgram["viewport"].Set(target.width, target.height);
-        tileRenderProgram["tilesX"] = target.tilesX;
-        tileRenderProgram["peakDepth"] = (int)options.peakDepth;
-        dispatch(target.tilesX, target.tilesY);
+        cy::GLSLProgram& tileRender = tileRenderPrograms[options.receivers];
+        tileRender["viewport"].Set(target.width, target.height);
+        tileRender["tilesX"] = target.tilesX;
+        tileRender["peakDepth"] = (int)options.peakDepth;
+        tileRender["isoThreshold"] = options.isoThreshold;
+        tileRender["cameraToWorld"] = camera.view.GetInverse();
+        tileRender["focal"] = camera.focal;
+        tileRender["orthographic"] = (int)camera.orthographic;
+        dispatch(tileRender, target.tilesX, target.tilesY);
     } else {
         // the quads blend over a copy of the mesh image
         glBlitNamedFramebuffer(target.meshFramebuffer, target.quadFramebuffer, 0, 0, target.width, target.height, 0, 0,
@@ -476,6 +519,7 @@ void renderSplats(const Camera& camera, const RenderTarget& target, const Render
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         quadProgram["viewport"].Set(target.width, target.height);
         quadProgram["peakDepth"] = (int)options.peakDepth;
+        quadProgram.Bind();
         glDrawArraysIndirect(GL_TRIANGLE_STRIP, (void*)(INDIRECT_DRAW * sizeof(GLuint)));
         glDisable(GL_BLEND);
     }
@@ -495,6 +539,8 @@ void present(const RenderOptions& options, int windowWidth, int windowHeight) {
     presentProgram["tilesX"] = screen.tilesX;
     presentProgram["selectedId"] = options.selectedId;
     presentProgram["depthRange"] = options.depthRange;
+    presentProgram["lightDepthRange"] = options.lightDepthRange;
+    presentProgram.Bind();
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);

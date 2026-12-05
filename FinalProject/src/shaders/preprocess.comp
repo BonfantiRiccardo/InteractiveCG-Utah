@@ -4,6 +4,7 @@
 #define USE_COUNTS
 #include "common.glsl"
 #include "lighting.glsl"
+#include "shadow.glsl"
 
 layout(local_size_x = 256) in;
 
@@ -17,7 +18,8 @@ uniform float zNear;            // closer splats are culled
 uniform bool  tightBounds;      // box where alpha >= 1/255, instead of the 3 sigma square of 3DGS
 uniform bool  tileMode;         // tile renderer: one pair per touched tile / quad renderer: one pair per splat
 uniform bool  computeColor;     // false when only the footprints and depths are needed
-uniform bool  relight;          // false: keep the captured colors (no lights, ambient scale 1)
+uniform bool  relight;          // false: keep the captured colors (no light, ambient scale 1)
+uniform int   receivers;        // how the meshes shadow the splats, one of the RECEIVERS_ constants
 uniform int   debugView;
 
 // Color of a splat seen along dir: spherical harmonics up to degree 3, as in 3DGS.
@@ -46,22 +48,32 @@ vec3 evaluateSH(uint splat, vec3 dir) {
     return max(color + 0.5, 0.0);
 }
 
-// Relights a splat. Its captured color counts as albedo times the sky light, so the ambient scales the sky and each
-// light adds its own term. The normal is the shortest axis, flipped to face the camera.
-vec3 shade(uint splat, vec3 position, vec3 color) {
+// Relights a splat. Its captured color counts as albedo times the sky light, so the ambient scales the sky and the
+// light adds its own term. The normal is the shortest axis, flipped to face the camera. direct is the light's share.
+vec3 shade(uint splat, vec3 position, vec3 color, out vec3 direct) {
+    direct = vec3(0.0);
     vec3 n = splatNormal[splat].xyz;
     if (dot(n, eye.xyz - position * eye.w) < 0.0) n = -n;
     if (debugView == VIEW_NORMALS) return 0.5 + 0.5 * n;
     if (debugView == VIEW_FLATNESS) return vec3(splatNormal[splat].w);
+    if (debugView == VIEW_SHADOW_MASK) {        // white times V, here in R0, in the tile renderer in R1 and R2
+        if (receivers >= RECEIVERS_PIXEL) direct = vec3(1.0);
+        return vec3(receivers == RECEIVERS_SPLAT ? meshVisibility(position) : 1.0);
+    }
     if (!relight && debugView != VIEW_LIGHT) return color;
 
+    vec3 albedo = debugView == VIEW_LIGHT ? vec3(1.0) : toLinear(color);
     vec3 sum = vec3(ambient);
-    for (uint j = 0u; j < lightCount; j++) {
+    if (hasLight != 0u) {
         vec3 l;
-        vec3 E = irradiance(light[j], position, l);
-        sum += E * max(dot(n, l), 0.0);
+        vec3 E = irradiance(light, position, l);
+        float cosine = max(dot(n, l), 0.0);
+        if (receivers == RECEIVERS_SPLAT && cosine > 0.0 && E != vec3(0.0)) cosine *= meshVisibility(position);
+        sum += E * cosine;
     }
-    return toSrgb((debugView == VIEW_LIGHT ? vec3(1.0) : toLinear(color)) * sum);
+    vec3 shaded = toSrgb(albedo * sum);
+    if (receivers >= RECEIVERS_PIXEL) direct = shaded - toSrgb(albedo * ambient);
+    return shaded;
 }
 
 // Projects one splat: 2D mean, conic, bounding box and color, and counts the (key, value) pairs it needs.
@@ -116,8 +128,10 @@ void main() {
 
     record[i].meanExtent   = vec4(mean, extent);
     record[i].conicOpacity = vec4(conic, opacity);
-    vec3 color = computeColor ? shade(i, position, evaluateSH(i, normalize(position * eye.w - eye.xyz))) : vec3(0.0);
+    vec3 direct = vec3(0.0);
+    vec3 color = computeColor ? shade(i, position, evaluateSH(i, normalize(position * eye.w - eye.xyz)), direct) : vec3(0.0);
     record[i].colorDepth   = vec4(color, depth);
-    record[i].depthSlope   = vec4(slope, 0.0, 0.0);
+    record[i].depthSlope   = slope;
+    record[i].direct       = uvec2(packHalf2x16(direct.rg), packHalf2x16(vec2(direct.b, 0.0)));
     splatOffset[i] = tileMode ? uint((tiles.z - tiles.x + 1) * (tiles.w - tiles.y + 1)) : 1u;
 }

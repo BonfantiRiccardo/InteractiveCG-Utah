@@ -7,7 +7,6 @@
 #include <cyTriMesh.h>
 
 const float PI = 3.14159265f;
-const int   MAX_LIGHTS = 8;
 const int   PALETTE_SIZE = 6;
 const cy::Vec3f PALETTE[PALETTE_SIZE] = { { 1, 1, 1 }, { 1, 0.75f, 0.5f }, { 0.55f, 0.7f, 1 },
                                           { 1, 0.35f, 0.3f }, { 0.4f, 1, 0.45f }, { 1, 0.62f, 0.62f } };
@@ -35,9 +34,12 @@ struct Shape {
 
 // Content of the light buffer, in the layout of the uniform block of shaders/lighting.glsl.
 struct LightBlock {
-    unsigned count;
-    float    ambient, padding[2];
-    float    lights[MAX_LIGHTS][12];    // position, direction, color: 4 floats each
+    float    light[12];             // position, direction, color: 4 floats each
+    unsigned hasLight;
+    float    ambient;
+    unsigned hasLightMaps;          // the light casts shadows through the light maps of shadows.h
+    float    lightBias;             // distance that a point moves toward the light before a lookup, divided by its w
+    float    lightMapMatrix[16];    // world space to light map coordinates, column-major
 };
 
 std::vector<SceneObject> objects;
@@ -45,7 +47,7 @@ Shape shapes[OBJECT_TYPES];
 int   selected = -1;                // index in objects, or -1
 float ambient = 1;                  // scale of the light of the capture
 bool  showLightShapes = true;
-unsigned sceneVersion = 0;          // grows whenever an object changes, so cached light maps know when to rebuild
+unsigned sceneVersion = 0;          // grows whenever an object moves or changes shape, so cached light maps know when to rebuild
 
 // Appends the triangles of an OBJ file as 8 floats per vertex (position and normal, each padded to 4).
 // A centered shape gets its origin in the middle of its bounding box. Otherwise it keeps the origin of the file.
@@ -101,10 +103,9 @@ bool buildShapes(std::vector<float>& vertices) {
     return true;
 }
 
-// True when two objects have the same type, transform, size, color and light settings.
+// True when two objects have the same type, transform, size and cone, everything that the light maps depend on.
 bool sameObject(const SceneObject& a, const SceneObject& b) {
-    return a.type == b.type && a.position == b.position && a.rotation == b.rotation && a.size == b.size &&
-           a.color == b.color && a.intensity == b.intensity && a.reach == b.reach && a.cone == b.cone;
+    return a.type == b.type && a.position == b.position && a.rotation == b.rotation && a.size == b.size && a.cone == b.cone;
 }
 
 // Starts a new scene version if any object changed since the last call. Call it once per frame.
@@ -115,27 +116,27 @@ void trackSceneChanges() {
     sceneVersion++;
 }
 
-// Number of lights among the objects.
-int lightCount() {
-    int count = 0;
-    for (const SceneObject& object : objects) count += object.type != OBJECT_MESH;
-    return count;
+// Index of the light among the objects, or -1 if there is none. The scene has at most one light.
+int lightIndex() {
+    for (int i = 0; i < (int)objects.size(); i++) if (objects[i].type != OBJECT_MESH) return i;
+    return -1;
 }
 
-// Packs the lights of the scene for the shaders.
+// Packs the light of the scene for the shaders.
 LightBlock packLights() {
     LightBlock block = {};
     block.ambient = ambient;
-    for (const SceneObject& object : objects) {
-        if (object.type == OBJECT_MESH || block.count == MAX_LIGHTS) continue;
-        bool directional = object.type == OBJECT_DIRECTIONAL_LIGHT, spot = object.type == OBJECT_SPOT_LIGHT;
-        cy::Vec3f direction = -object.rotation.Column(2);
-        cy::Vec3f p = directional ? -direction : object.position;       // a directional light stores the direction toward it
-        cy::Vec3f color = PALETTE[object.color] * object.intensity;
-        float values[12] = { p.x, p.y, p.z, directional ? 0.0f : 1.0f,
-                             direction.x, direction.y, direction.z, spot ? std::cos(object.cone * PI / 180) : -2.0f,
-                             color.x, color.y, color.z, object.reach };
-        std::copy(values, values + 12, block.lights[block.count++]);
-    }
+    int i = lightIndex();
+    if (i < 0) return block;
+    const SceneObject& object = objects[i];
+    bool directional = object.type == OBJECT_DIRECTIONAL_LIGHT, spot = object.type == OBJECT_SPOT_LIGHT;
+    cy::Vec3f direction = -object.rotation.Column(2);
+    cy::Vec3f p = directional ? -direction : object.position;       // a directional light stores the direction toward it
+    cy::Vec3f color = PALETTE[object.color] * object.intensity;
+    float values[12] = { p.x, p.y, p.z, directional ? 0.0f : 1.0f,
+                         direction.x, direction.y, direction.z, spot ? std::cos(object.cone * PI / 180) : -2.0f,
+                         color.x, color.y, color.z, object.reach };
+    std::copy(values, values + 12, block.light);
+    block.hasLight = 1;
     return block;
 }
