@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 #include <numeric>
 #include <random>
 #include <GL/glew.h>
@@ -6,6 +7,10 @@
 #include <cyGL.h>           // after cyMatrix.h, so that it can set matrix and vector uniforms
 #include "splat_loader.h"
 #include "scene.h"
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#include "stb_image.h"
 
 const int       TILE_SIZE  = 16;            // these four match shaders/common.glsl
 const GLuint    SORT_BLOCK = 4096;
@@ -14,6 +19,7 @@ const float     NO_MESH    = 1e30f;
 const float     Z_NEAR     = 0.2f;          // near plane of the main camera: closer splats are culled
 const GLuint    MAX_PAIRS  = 1u << 27;      // limit of the sort buffers: 2 GB
 const int       RECORD_FLOATS = 16;         // size of struct Record in shaders/common.glsl
+const int       MAX_TEXTURE_SIZE = 4096;    // larger mesh textures are halved when they are loaded
 const cy::Vec3f BACKGROUND(0, 0, 0);
 
 // Shader storage binding points, as numbered in shaders/common.glsl.
@@ -26,8 +32,8 @@ enum Indirect { INDIRECT_SORT = 0, INDIRECT_RANGES = 3, INDIRECT_DRAW = 6, INDIR
 
 // Texture units, image units and uniform blocks, as in shaders/common.glsl.
 enum TextureUnit { UNIT_IMAGE, UNIT_OTHER_IMAGE, UNIT_MESH_COLOR, UNIT_MESH_INFO, UNIT_SURFACE, UNIT_LIGHT_DEPTH,
-                   UNIT_LIGHT_TRANSMITTANCE, UNIT_LIGHT_DEPTH_VALUES, UNIT_REFERENCE_TRANSMITTANCE };
-enum ImageUnit { IMAGE_COLOR, IMAGE_SURFACE, IMAGE_HASHED, IMAGE_TRANSMITTANCE };
+                   UNIT_LIGHT_TRANSMITTANCE, UNIT_LIGHT_DEPTH_VALUES, UNIT_REFERENCE_TRANSMITTANCE, UNIT_MESH_TEXTURE };
+enum ImageUnit { IMAGE_COLOR, IMAGE_SURFACE };
 enum UniformBlock { BLOCK_LIGHTS };
 
 enum Pass { PASS_LIGHT_DEPTH, PASS_LIGHT_SPLATS, PASS_MESHES, PASS_PREPROCESS, PASS_SCAN, PASS_DUPLICATE, PASS_SORT,
@@ -38,14 +44,6 @@ const char* PASS_NAMES[PASS_COUNT] = { "light depth", "light splats", "meshes", 
 // Debug views, in the order of shaders/common.glsl. The views from VIEW_LIGHT_DEPTH on show the light maps.
 enum DebugView { VIEW_IMAGE, VIEW_TILE_LOAD, VIEW_DIFFERENCE, VIEW_NORMALS, VIEW_FLATNESS, VIEW_LIGHT, VIEW_DEPTH,
                  VIEW_SHADOW_MASK, VIEW_LIGHT_DEPTH, VIEW_TRANSMITTANCE, VIEW_TRANSMITTANCE_ERROR, VIEW_COUNT };
-
-// How the meshes shadow the splats: not at all, with one lookup per splat at its mean (R0), per pixel at the visible
-// surface (R1), or per splat and pixel at the peak of the splat along the pixel's ray (R2). As in shaders/common.glsl.
-enum Receivers { RECEIVERS_OFF, RECEIVERS_SPLAT, RECEIVERS_PIXEL, RECEIVERS_SPLAT_PIXEL, RECEIVERS_COUNT };
-
-// How the splats shadow the meshes: not at all, through the translucent map (each splat lets 1 - alpha of the light
-// through), alpha clip (opaque where alpha reaches a threshold) or hashed shadows (the mean of many binary maps).
-enum Casters { CASTERS_OFF, CASTERS_TRANSLUCENT, CASTERS_CLIP, CASTERS_HASHED, CASTERS_COUNT };
 
 // A view of the scene. focal is the focal length in pixels for a perspective camera, and the number of pixels per world
 // unit for an orthographic one.
@@ -64,12 +62,10 @@ struct RenderOptions {
     bool  tightBounds = true;       // box where alpha >= 1/255, instead of the 3 sigma square of 3DGS
     bool  peakDepth = true;         // compare splats with meshes at their peak along the pixel ray, not at their center
     bool  computeColor = true;      // false when a view needs only the footprints and depths of the splats
-    int   receivers = RECEIVERS_SPLAT;  // how the meshes shadow the splats. R1 and R2 need the tile renderer
-    int   casters = CASTERS_TRANSLUCENT;    // how the splats shadow the meshes
-    float isoThreshold = 0.5f;      // the visible surface of the splats is where the transmittance falls below this
+    bool  meshShadows = true;       // the meshes shadow the splats: per splat and pixel (R2) with tiles, per splat (R0) with quads
+    bool  splatShadows = true;      // the splats shadow the meshes through the translucent map
+    bool  mipFilter = false;        // light maps: opacity scaled so that the 0.3 pixel dilation keeps the integral (Mip-Splatting)
     float shadowBias = 2;           // texels that a point moves toward the light before a lookup, and a splat away from it
-    float clipThreshold = 0.4f;     // alpha clip: a splat is opaque where alpha reaches this
-    float hashedSamples = 16;       // hashed shadows: number of binary maps, 1 to 64, rounded where it is used
     int   debugView = VIEW_IMAGE;
     int   selectedId = 0;           // id of the object to outline (index + 1), 0 for none
     float depthRange = 1;           // depth shown as red in the depth view
@@ -139,8 +135,8 @@ GLuint finalImage = 0, finalFramebuffer;                // the screen image afte
 
 cy::GLSLProgram preprocessProgram, scanReduceProgram, scanDownProgram, setupProgram, duplicateProgram, sortHistogramProgram,
                 sortScatterProgram, tileRangesProgram, quadProgram, presentProgram, meshProgram, depthProgram,
-                translucentProgram, hashedProgram, hashedMeanProgram;
-cy::GLSLProgram tileRenderPrograms[RECEIVERS_COUNT];    // the tile renderer compiled for each receiver mode
+                translucentProgram;
+cy::GLSLProgram tileRenderPrograms[2];                  // the tile renderer compiled without and with the mesh shadows
 
 GLuint passQuery[PASS_COUNT];       // GPU timer of each pass
 bool   passTimed[PASS_COUNT];       // the timer ran since its result was last read
@@ -219,20 +215,18 @@ bool buildPrograms() {
         { &preprocessProgram, "shaders/preprocess.comp" },       { &scanReduceProgram, "shaders/scan_reduce.comp" },
         { &scanDownProgram, "shaders/scan_down.comp" },          { &setupProgram, "shaders/setup.comp" },
         { &duplicateProgram, "shaders/duplicate.comp" },         { &sortHistogramProgram, "shaders/sort_histogram.comp" },
-        { &sortScatterProgram, "shaders/sort_scatter.comp" },    { &tileRangesProgram, "shaders/tile_ranges.comp" },
-        { &hashedMeanProgram, "shaders/hashed_mean.comp" } };
+        { &sortScatterProgram, "shaders/sort_scatter.comp" },    { &tileRangesProgram, "shaders/tile_ranges.comp" } };
     bool ok = true;
     for (auto& entry : compute) ok = buildCompute(*entry.program, entry.file) && ok;
-    for (int mode = 0; mode < RECEIVERS_COUNT; mode++) {
-        std::string header = "#version 460 core\n#define RECEIVERS " + std::to_string(mode) + "\n";
-        ok = buildCompute(tileRenderPrograms[mode], "shaders/tile_render.comp", header.c_str()) && ok;
+    for (int shadows = 0; shadows < 2; shadows++) {
+        std::string header = std::string("#version 460 core\n#define MESH_SHADOWS ") + (shadows ? "true" : "false") + "\n";
+        ok = buildCompute(tileRenderPrograms[shadows], "shaders/tile_render.comp", header.c_str()) && ok;
     }
     ok = quadProgram.BuildFilesEx("shaders/quad.vert", "shaders/quad.frag") && ok;
     ok = presentProgram.BuildFilesEx("shaders/present.vert", "shaders/present.frag") && ok;
     ok = meshProgram.BuildFilesEx("shaders/mesh.vert", "shaders/mesh.frag") && ok;
     ok = depthProgram.BuildFilesEx("shaders/mesh.vert", "shaders/depth.frag") && ok;
     ok = translucentProgram.BuildFilesEx("shaders/translucent.vert", "shaders/translucent.frag") && ok;
-    ok = hashedProgram.BuildFilesEx("shaders/translucent.vert", "shaders/hashed.frag") && ok;
     return ok;
 }
 
@@ -252,6 +246,44 @@ void allocateSortBuffers(GLuint pairs) {
         count = groups(count, SCAN_BLOCK);
         allocateBuffer(buffer, ((size_t)count + 1) * sizeof(GLuint));
     }
+}
+
+// Loads an image file as an sRGB texture with mipmaps, halved until it fits MAX_TEXTURE_SIZE. Returns 0 on failure.
+// A file that several materials use is loaded once.
+GLuint loadTexture(const std::string& file) {
+    static std::map<std::string, GLuint> loaded;
+    if (loaded.count(file)) return loaded[file];
+    int width, height, channels;
+    stbi_set_flip_vertically_on_load(1);                    // texture coordinates start at the bottom row
+    unsigned char* pixels = stbi_load(file.c_str(), &width, &height, &channels, 4);
+    if (!pixels) { std::cerr << "Cannot load " << file << std::endl; return loaded[file] = 0; }
+    std::vector<unsigned char> image(pixels, pixels + (size_t)width * height * 4);
+    stbi_image_free(pixels);
+    while (std::max(width, height) > MAX_TEXTURE_SIZE) {    // each texel becomes the mean of 2x2 texels
+        int w = std::max(width / 2, 1), h = std::max(height / 2, 1);
+        std::vector<unsigned char> half((size_t)w * h * 4);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                for (int c = 0; c < 4; c++) {
+                    int sum = 0;
+                    for (int k = 0; k < 4; k++)
+                        sum += image[((size_t)std::min(2 * y + k / 2, height - 1) * width + std::min(2 * x + k % 2, width - 1)) * 4 + c];
+                    half[((size_t)y * w + x) * 4 + c] = (unsigned char)((sum + 2) / 4);
+                }
+        image.swap(half);
+        width = w;
+        height = h;
+    }
+    int levels = 1;
+    while (std::max(width, height) >> levels) levels++;
+    GLuint texture;
+    glCreateTextures(GL_TEXTURE_2D, 1, &texture);
+    glTextureStorage2D(texture, levels, GL_SRGB8_ALPHA8, width, height);
+    glTextureSubImage2D(texture, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, image.data());
+    glGenerateTextureMipmap(texture);
+    glTextureParameteri(texture, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTextureParameterf(texture, GL_TEXTURE_MAX_ANISOTROPY, 8.0f);
+    return loaded[file] = texture;
 }
 
 // Replaces a texture by an empty one of the given size.
@@ -299,6 +331,9 @@ bool initRenderer(const SplatData& splats) {
     splatCount = splats.count;
     std::vector<float> meshVertices;
     if (!buildShapes(meshVertices)) return false;
+    for (Shape& shape : modelShapes)
+        for (Part& part : shape.parts)
+            if (!part.textureFile.empty()) part.texture = loadTexture(part.textureFile);
     GLuint* buffers[] = { &positionBuffer, &covarianceBuffer, &shBuffer, &recordBuffer, &offsetBuffer, &frameInfoBuffer,
                           &indirectBuffer, &keyBuffer[0], &keyBuffer[1], &valueBuffer[0], &valueBuffer[1], &histogramBuffer,
                           &scanLevelBuffer[0], &scanLevelBuffer[1], &scanLevelBuffer[2], &normalBuffer, &meshVertexBuffer,
@@ -397,10 +432,14 @@ void drawObjects(cy::GLSLProgram& program, bool lightShapes) {
         bool isLight = object.type != OBJECT_MESH;
         if (isLight && !lightShapes) continue;
         program["model"] = cy::Matrix4f(object.rotation * object.size, object.position);
-        program["color"] = PALETTE[object.color] * (isLight ? 1.0f : 0.8f);
         program["unlit"] = (int)isLight;
         program["objectId"] = i + 1;
-        glDrawArrays(GL_TRIANGLES, shapes[object.type].first, shapes[object.type].count);
+        for (const Part& part : shapeOf(object).parts) {
+            program["color"] = PALETTE[object.color] * (isLight ? 1.0f : 0.8f) * part.color;
+            program["textured"] = int(part.texture != 0);
+            glBindTextureUnit(UNIT_MESH_TEXTURE, part.texture);
+            glDrawArrays(GL_TRIANGLES, part.first, part.count);
+        }
     }
 }
 
@@ -444,7 +483,8 @@ int projectSplats(const Camera& camera, int width, int height, const RenderOptio
     preprocessProgram["tileMode"] = (int)options.useTiles;
     preprocessProgram["computeColor"] = (int)options.computeColor;
     preprocessProgram["relight"] = int(lightIndex() >= 0 || ambient != 1);
-    preprocessProgram["receivers"] = options.receivers;
+    preprocessProgram["meshShadows"] = (int)options.meshShadows;
+    preprocessProgram["mipFilter"] = (int)options.mipFilter;
     preprocessProgram["debugView"] = options.debugView;
     dispatch(preprocessProgram, groups(splatCount, 256));
     endPass();
@@ -500,11 +540,10 @@ void renderSplats(const Camera& camera, const RenderTarget& target, const Render
     if (options.useTiles) {
         glBindImageTexture(IMAGE_COLOR, target.tileImage, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
         glBindImageTexture(IMAGE_SURFACE, target.surfaceImage, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
-        cy::GLSLProgram& tileRender = tileRenderPrograms[options.receivers];
+        cy::GLSLProgram& tileRender = tileRenderPrograms[options.meshShadows];
         tileRender["viewport"].Set(target.width, target.height);
         tileRender["tilesX"] = target.tilesX;
         tileRender["peakDepth"] = (int)options.peakDepth;
-        tileRender["isoThreshold"] = options.isoThreshold;
         tileRender["cameraToWorld"] = camera.view.GetInverse();
         tileRender["focal"] = camera.focal;
         tileRender["orthographic"] = (int)camera.orthographic;

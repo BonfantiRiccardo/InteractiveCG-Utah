@@ -11,13 +11,11 @@ uniform float bias;                 // distance that a splat moves away from the
 
 out vec2 offset;                    // from the splat mean, in texels
 flat out vec4 conicOpacity;
-flat out uint splat;
 
 // One quad per splat that the light sees, over its bounding box, with the depth of the splat seen from the light.
 // The bias moves the splat away from the light, so that a splat touching a mesh does not shadow it.
 void main() {
-    splat = sortValue[gl_InstanceID];
-    Record r = record[splat];
+    Record r = record[sortValue[gl_InstanceID]];
     vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0;
     offset = corner * r.meanExtent.zw;
     conicOpacity = r.conicOpacity;

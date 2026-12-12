@@ -18,8 +18,9 @@ uniform float zNear;            // closer splats are culled
 uniform bool  tightBounds;      // box where alpha >= 1/255, instead of the 3 sigma square of 3DGS
 uniform bool  tileMode;         // tile renderer: one pair per touched tile / quad renderer: one pair per splat
 uniform bool  computeColor;     // false when only the footprints and depths are needed
+uniform bool  mipFilter;        // light maps: opacity scaled so that the dilation keeps the integral (Mip-Splatting 2D filter)
 uniform bool  relight;          // false: keep the captured colors (no light, ambient scale 1)
-uniform int   receivers;        // how the meshes shadow the splats, one of the RECEIVERS_ constants
+uniform bool  meshShadows;      // meshes shadow the splats: per splat here for the quads (R0), per splat and pixel for the tiles (R2)
 uniform int   debugView;
 
 // Color of a splat seen along dir: spherical harmonics up to degree 3, as in 3DGS.
@@ -52,13 +53,14 @@ vec3 evaluateSH(uint splat, vec3 dir) {
 // light adds its own term. The normal is the shortest axis, flipped to face the camera. direct is the light's share.
 vec3 shade(uint splat, vec3 position, vec3 color, out vec3 direct) {
     direct = vec3(0.0);
+    bool perSplat = meshShadows && !tileMode, perPixel = meshShadows && tileMode;     // R0, R2
     vec3 n = splatNormal[splat].xyz;
     if (dot(n, eye.xyz - position * eye.w) < 0.0) n = -n;
     if (debugView == VIEW_NORMALS) return 0.5 + 0.5 * n;
     if (debugView == VIEW_FLATNESS) return vec3(splatNormal[splat].w);
-    if (debugView == VIEW_SHADOW_MASK) {        // white times V, here in R0, in the tile renderer in R1 and R2
-        if (receivers >= RECEIVERS_PIXEL) direct = vec3(1.0);
-        return vec3(receivers == RECEIVERS_SPLAT ? meshVisibility(position) : 1.0);
+    if (debugView == VIEW_SHADOW_MASK) {        // white times V, here in R0, in the tile renderer in R2
+        if (perPixel) direct = vec3(1.0);
+        return vec3(perSplat ? meshVisibility(position) : 1.0);
     }
     if (!relight && debugView != VIEW_LIGHT) return color;
 
@@ -68,11 +70,11 @@ vec3 shade(uint splat, vec3 position, vec3 color, out vec3 direct) {
         vec3 l;
         vec3 E = irradiance(light, position, l);
         float cosine = max(dot(n, l), 0.0);
-        if (receivers == RECEIVERS_SPLAT && cosine > 0.0 && E != vec3(0.0)) cosine *= meshVisibility(position);
+        if (perSplat && cosine > 0.0 && E != vec3(0.0)) cosine *= meshVisibility(position);
         sum += E * cosine;
     }
     vec3 shaded = toSrgb(albedo * sum);
-    if (receivers >= RECEIVERS_PIXEL) direct = shaded - toSrgb(albedo * ambient);
+    if (perPixel) direct = shaded - toSrgb(albedo * ambient);
     return shaded;
 }
 
@@ -105,6 +107,10 @@ void main() {
     float a = cov[0][0] + 0.3, b = cov[0][1], c = cov[1][1] + 0.3;
     float det = a * c - b * b;
     if (det <= 0.0) return;
+    if (mipFilter) {
+        opacity *= sqrt(max(cov[0][0] * cov[1][1] - b * b, 0.0) / det);
+        if (opacity < ALPHA_MIN) return;
+    }
 
     vec2 extent;
     if (tightBounds) {

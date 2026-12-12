@@ -14,18 +14,17 @@ layout(binding = UNIT_MESH_INFO) uniform sampler2D meshInfo;      // r: view dep
 uniform ivec2 viewport;
 uniform int   tilesX;
 uniform bool  peakDepth;            // compare a splat with the meshes at its peak along the pixel's ray, not at its center
-uniform float isoThreshold;         // the visible surface of the splats is where the transmittance falls below this
 uniform mat4  cameraToWorld;        // view space to world space
 uniform float focal;                // as in preprocess.comp
 uniform bool  orthographic;
 
-const int  receivers = RECEIVERS;           // how the meshes shadow the splats. renderer.h sets it and the #version per compile
+const bool meshShadows = MESH_SHADOWS;      // the meshes shadow each splat at its peak (R2). renderer.h sets it and the #version
 const uint BATCH = 256u;                    // splats loaded per round, one by each thread
 shared vec2 batchMean[BATCH];
 shared vec4 batchConicOpacity[BATCH];
 shared vec4 batchColorDepth[BATCH];
 shared vec2 batchSlope[BATCH];
-shared vec3 batchDirect[BATCH];             // share of the color that the light adds, in R1 and R2
+shared vec3 batchDirect[BATCH];             // share of the color that the light adds, for the mesh shadows
 shared uint finishedPixels;
 
 // World position of the point at a view depth on the ray through the center of a pixel.
@@ -42,13 +41,12 @@ void main() {
     uvec2 range = tileRange[gl_WorkGroupID.y * uint(tilesX) + gl_WorkGroupID.x];
 
     vec3  color = vec3(0.0);
-    vec3  direct = vec3(0.0);                                   // share of color that the light adds, per pixel
     float T = 1.0;                                              // transmittance left at this pixel
     bool  finished = any(greaterThanEqual(pixel, viewport));    // pixels of a border tile outside the image
     bool  counted = false;
     float meshDepth = finished ? 0.0 : texelFetch(meshInfo, pixel, 0).r;
     float stopDepth = peakDepth ? meshDepth / (1.0 - PEAK_RANGE) : meshDepth;  // splats this deep are behind the mesh everywhere
-    float surface = 0.0;                                        // depth where T falls below isoThreshold
+    float surface = 0.0;                                        // depth where T falls below ISO_T
     if (lane == 0u) finishedPixels = 0u;
 
     // cycle through the splats of this tile in batches, one per thread, until all pixels are finished
@@ -59,7 +57,7 @@ void main() {
             batchConicOpacity[lane] = r.conicOpacity;
             batchColorDepth[lane] = r.colorDepth;
             batchSlope[lane] = r.depthSlope.xy;
-            if (receivers >= RECEIVERS_PIXEL) batchDirect[lane] = vec3(unpackHalf2x16(r.direct.x), unpackHalf2x16(r.direct.y).x);
+            if (meshShadows) batchDirect[lane] = vec3(unpackHalf2x16(r.direct.x), unpackHalf2x16(r.direct.y).x);
         }
         barrier();          // wait for all threads to load their splat, so the batch is complete
 
@@ -79,14 +77,13 @@ void main() {
             if (peakDepth && peak >= meshDepth && depth * (1.0 + PEAK_RANGE) >= meshDepth) continue;
             if (T * (1.0 - alpha) < 0.0001) { finished = true; break; }
             vec3 c = batchColorDepth[j].rgb;
-            if (receivers == RECEIVERS_SPLAT_PIXEL && batchDirect[j] != vec3(0.0)) {    // shadow at the peak of this splat
+            if (meshShadows && batchDirect[j] != vec3(0.0)) {    // shadow at the peak of this splat
                 float point = clamp(peak, depth * (1.0 - PEAK_RANGE), depth * (1.0 + PEAK_RANGE));
                 c -= (1.0 - meshVisibility(worldPoint(pixel, point))) * batchDirect[j];
             }
-            if (receivers == RECEIVERS_PIXEL) direct += batchDirect[j] * alpha * T;
             color += c * alpha * T;
             T *= 1.0 - alpha;
-            if (surface == 0.0 && T < isoThreshold) surface = clamp(peak, depth * (1.0 - PEAK_RANGE), depth * (1.0 + PEAK_RANGE));
+            if (surface == 0.0 && T < ISO_T) surface = clamp(peak, depth * (1.0 - PEAK_RANGE), depth * (1.0 + PEAK_RANGE));
         }
 
         // all threads leave the loop together, once every pixel of the tile is finished
@@ -96,7 +93,6 @@ void main() {
     }
     if (all(lessThan(pixel, viewport))) {
         if (surface == 0.0 && meshDepth < NO_MESH) surface = meshDepth;
-        if (receivers == RECEIVERS_PIXEL && surface > 0.0) color -= (1.0 - meshVisibility(worldPoint(pixel, surface))) * direct;
         imageStore(outputImage, pixel, vec4(color + T * texelFetch(meshColor, pixel, 0).rgb, 1.0));
         imageStore(surfaceImage, pixel, vec4(surface));
     }

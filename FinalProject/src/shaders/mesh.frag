@@ -5,13 +5,16 @@
 
 uniform vec4 eye;               // camera position and 1, or for an orthographic camera the direction toward it and 0
 uniform vec3 up;                // up direction of the scene
+layout(binding = UNIT_MESH_TEXTURE) uniform sampler2D albedoTexture;     // diffuse texture of the part, read as linear color
 uniform vec3 color;             // albedo of a mesh, or color of the shape of a light
+uniform bool textured;          // the albedo is color times the texture
 uniform bool unlit;             // shape of a light
 uniform int  objectId;          // index of the object + 1
 uniform int  debugView;
 
 in vec3  worldPosition;
 in vec3  worldNormal;
+in vec2  texCoord;
 in float viewDepth;
 
 layout(location = 0) out vec4 fragColor;
@@ -30,7 +33,7 @@ void main() {
     else if (debugView == VIEW_NORMALS) result = 0.5 + 0.5 * n;
     else if (debugView == VIEW_SHADOW_MASK) result = vec3(meshVisibility(worldPosition) * splatTransmittance(worldPosition));
     else if (debugView != VIEW_FLATNESS) {
-        vec3 albedo = debugView == VIEW_LIGHT ? vec3(1.0) : color;
+        vec3 albedo = debugView == VIEW_LIGHT ? vec3(1.0) : textured ? color * texture(albedoTexture, texCoord).rgb : color;
         vec3 sum = albedo * ambient * mix(GROUND_LIGHT, 1.0, 0.5 + 0.5 * dot(n, up));
         if (hasLight != 0u) {
             vec3 l;

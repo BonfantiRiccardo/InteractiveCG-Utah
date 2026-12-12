@@ -10,13 +10,12 @@ struct LightMaps {
     int           size = 0;                 // texels on each side
     Camera        camera;                   // the view from the light
     cy::Matrix4f  matrix;                   // world space to map coordinates: xy and depth in [0, 1] after the division by w
-    cy::Vec2f     casterDepths;             // map depths of the nearest and farthest point of the bounding sphere of the teapots
+    cy::Vec2f     casterDepths;             // map depths of the nearest and farthest point of the bounding sphere of the meshes
     float         offsetScale = 1;          // the reference copies the depth offsets of the main map in world units
     GLuint        depth = 0;                // depth of the meshes, with stencil 1 where a mesh is
     GLuint        transmittance = 0;        // light that the splats let through to the nearest mesh, 1 where no mesh is
-    GLuint        hashedBits = 0;           // hashed shadows: bit k is set where the light passes in binary map k
     GLuint        framebuffer = 0;
-    bool          valid = false;            // there is a spot or directional light and a teapot
+    bool          valid = false;            // there is a spot or directional light and a mesh
     unsigned      version = ~0u;            // scene version that the maps show
     RenderOptions builtWith;                // options of the last build
 };
@@ -24,9 +23,9 @@ struct LightMaps {
 LightMaps lightMaps, referenceMaps;         // the maps of the light, and the reference of the error view
 GLuint    depthValueSampler;                // reads the depth map without the comparison, for the depth view
 
-// Creates the light maps of a size, and the bits of the hashed shadows if asked. The depth map is read with hardware PCF.
+// Creates the light maps of a size. The depth map is read with hardware PCF.
 // Outside the maps, the border values (depth 1, transmittance 1) leave every point lit.
-void createLightMaps(LightMaps& maps, int size, bool hashed) {
+void createLightMaps(LightMaps& maps, int size) {
     const float border[4] = { 1, 1, 1, 1 };
     maps.size = size;
     glCreateTextures(GL_TEXTURE_2D, 1, &maps.depth);
@@ -45,16 +44,11 @@ void createLightMaps(LightMaps& maps, int size, bool hashed) {
     glCreateFramebuffers(1, &maps.framebuffer);
     glNamedFramebufferTexture(maps.framebuffer, GL_DEPTH_STENCIL_ATTACHMENT, maps.depth, 0);
     glNamedFramebufferTexture(maps.framebuffer, GL_COLOR_ATTACHMENT0, maps.transmittance, 0);
-    if (hashed) {
-        glCreateTextures(GL_TEXTURE_2D, 1, &maps.hashedBits);
-        glTextureStorage2D(maps.hashedBits, 1, GL_RG32UI, size, size);
-        glNamedFramebufferTexture(maps.framebuffer, GL_COLOR_ATTACHMENT1, maps.hashedBits, 0);
-    }
 }
 
 // Creates the light maps and binds them to their texture units, the depth map twice: with and without the comparison.
 void initLightMaps() {
-    createLightMaps(lightMaps, LIGHT_MAP_SIZE, true);
+    createLightMaps(lightMaps, LIGHT_MAP_SIZE);
     glBindTextureUnit(UNIT_LIGHT_DEPTH, lightMaps.depth);
     glBindTextureUnit(UNIT_LIGHT_TRANSMITTANCE, lightMaps.transmittance);
     glCreateSamplers(1, &depthValueSampler);
@@ -65,19 +59,19 @@ void initLightMaps() {
     glBindSampler(UNIT_LIGHT_DEPTH_VALUES, depthValueSampler);
 }
 
-// Fits the camera of the light to the teapots with a small margin and finds their map depths. The maps hold their
-// shadows and the shadows of the splats on them. Returns false when there is no spot or directional light, or no teapot.
+// Fits the camera of the light to the meshes with a small margin and finds their map depths. The maps hold their
+// shadows and the shadows of the splats on them. Returns false when there is no spot or directional light, or no mesh.
 bool fitLightCamera(LightMaps& maps, cy::Vec3f sceneCenter, float sceneExtent) {
     Camera& camera = maps.camera;
     int size = maps.size, light = lightIndex();
     if (light < 0 || objects[light].type == OBJECT_POINT_LIGHT) return false;
-    cy::Vec3f center(0, 0, 0);              // bounding sphere of the teapots, around the mean of their centers
+    cy::Vec3f center(0, 0, 0);              // bounding sphere of the meshes, around the mean of their centers
     float radius = 0;
-    int teapots = 0;
+    int meshes = 0;
     for (const SceneObject& object : objects)
-        if (object.type == OBJECT_MESH) { center += object.position; teapots++; }
-    if (teapots == 0) return false;
-    center /= float(teapots);
+        if (object.type == OBJECT_MESH) { center += object.position; meshes++; }
+    if (meshes == 0) return false;
+    center /= float(meshes);
     for (const SceneObject& object : objects)
         if (object.type == OBJECT_MESH) radius = std::max(radius, (object.position - center).Length() + std::sqrt(3.0f) * object.size);
 
@@ -85,7 +79,7 @@ bool fitLightCamera(LightMaps& maps, cy::Vec3f sceneCenter, float sceneExtent) {
     cy::Vec3f direction = -source.rotation.Column(2), up = source.rotation.Column(1);
     if (source.type == OBJECT_SPOT_LIGHT) {
         // the narrower of two cones: the spot, which holds every lit point, and the bounding sphere seen from the light,
-        // which holds every point that a teapot can shadow
+        // which holds every point that a mesh can shadow
         float distance = (center - source.position).Length(), zFar = distance + radius;
         cy::Vec3f target = source.position + direction;
         float fovY = 2 * (source.cone + 1) * PI / 180;
@@ -125,67 +119,43 @@ void drawMeshDepth(const LightMaps& maps) {
     endPass();
 }
 
-// Transmittance of the splats in front of the meshes, from quads drawn only over the texels with a mesh. Hashed shadows
-// keep one bit per binary map, and a compute pass turns the bits into their mean.
+// Transmittance of the splats in front of the meshes, from quads drawn only over the texels with a mesh.
 void drawSplatShadows(const LightMaps& maps, const RenderOptions& options) {
     beginPass(PASS_LIGHT_SPLATS);
     const float allLight[4] = { 1, 1, 1, 1 };
     glNamedFramebufferDrawBuffer(maps.framebuffer, GL_COLOR_ATTACHMENT0);
     glClearNamedFramebufferfv(maps.framebuffer, GL_COLOR, 0, allLight);
-    if (options.casters != CASTERS_OFF) {
+    if (options.splatShadows) {
         RenderOptions footprints;               // one pair per visible splat, without colors or shadows
         footprints.useTiles = false;
         footprints.computeColor = false;
-        footprints.receivers = RECEIVERS_OFF;
+        footprints.meshShadows = false;
+        footprints.mipFilter = true;
         projectSplats(maps.camera, maps.size, maps.size, footprints);
 
-        bool hashed = options.casters == CASTERS_HASHED;
-        GLuint samples = (GLuint)std::lround(options.hashedSamples);
-        cy::GLSLProgram& program = hashed ? hashedProgram : translucentProgram;
-        program["viewport"].Set(maps.size, maps.size);
-        program["projection"] = maps.camera.projection;
-        program["orthographic"] = (int)maps.camera.orthographic;
-        program["peakDepth"] = (int)options.peakDepth;
-        program["bias"] = options.shadowBias * maps.offsetScale / maps.camera.focal;
-        if (hashed) {
-            const GLuint allPass[4] = { ~0u, ~0u, 0, 0 };
-            glNamedFramebufferDrawBuffer(maps.framebuffer, GL_COLOR_ATTACHMENT1);
-            glClearNamedFramebufferuiv(maps.framebuffer, GL_COLOR, 0, allPass);
-            glEnable(GL_COLOR_LOGIC_OP);
-            glLogicOp(GL_AND);
-            hashedProgram["samples"] = samples;
-        } else {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
-            translucentProgram["clip"] = int(options.casters == CASTERS_CLIP);
-            translucentProgram["clipThreshold"] = options.clipThreshold;
-        }
+        translucentProgram["viewport"].Set(maps.size, maps.size);
+        translucentProgram["projection"] = maps.camera.projection;
+        translucentProgram["orthographic"] = (int)maps.camera.orthographic;
+        translucentProgram["peakDepth"] = (int)options.peakDepth;
+        translucentProgram["bias"] = options.shadowBias * maps.offsetScale / maps.camera.focal;
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);
         glStencilFunc(GL_EQUAL, 1, 0xFF);
         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-        program.Bind();
+        translucentProgram.Bind();
         glDrawArraysIndirect(GL_TRIANGLE_STRIP, (void*)(INDIRECT_DRAW * sizeof(GLuint)));
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);     // the camera preprocess rewrites the records that the quads read
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
-        glDisable(GL_COLOR_LOGIC_OP);
-        if (hashed) {
-            glBindImageTexture(IMAGE_HASHED, maps.hashedBits, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RG32UI);
-            glBindImageTexture(IMAGE_TRANSMITTANCE, maps.transmittance, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
-            hashedMeanProgram["samples"] = samples;
-            dispatch(hashedMeanProgram, groups(maps.size, 16), groups(maps.size, 16));
-        }
     }
     endPass();
 }
 
-// True when two sets of options give the same light maps. The settings of a method count only when it is chosen.
+// True when two sets of options give the same light maps. The splat settings count only when the splats cast shadows.
 bool sameMapSettings(const RenderOptions& a, const RenderOptions& b) {
-    if (a.casters != b.casters) return false;
-    if (a.casters == CASTERS_OFF) return true;
-    return a.peakDepth == b.peakDepth && a.shadowBias == b.shadowBias &&
-           (a.casters != CASTERS_CLIP || a.clipThreshold == b.clipThreshold) &&
-           (a.casters != CASTERS_HASHED || std::lround(a.hashedSamples) == std::lround(b.hashedSamples));
+    if (a.splatShadows != b.splatShadows) return false;
+    return !a.splatShadows || (a.peakDepth == b.peakDepth && a.shadowBias == b.shadowBias);
 }
 
 // Rebuilds the light maps if an object or one of their settings changed since the last build. Call it every frame after
@@ -213,12 +183,12 @@ void updateLightMaps(LightMaps& maps, const RenderOptions& options, cy::Vec3f sc
 // light camera and the depth offsets of the main map in world units. The maps are created on first use.
 void updateReferenceMaps(const RenderOptions& options, cy::Vec3f sceneCenter, float sceneExtent) {
     if (!referenceMaps.framebuffer) {
-        createLightMaps(referenceMaps, REFERENCE_MAP_SIZE, false);
+        createLightMaps(referenceMaps, REFERENCE_MAP_SIZE);
         referenceMaps.offsetScale = float(REFERENCE_MAP_SIZE) / LIGHT_MAP_SIZE;
         glBindTextureUnit(UNIT_REFERENCE_TRANSMITTANCE, referenceMaps.transmittance);
     }
     RenderOptions reference;
-    reference.casters = CASTERS_TRANSLUCENT;
+    reference.splatShadows = true;
     reference.peakDepth = true;
     reference.shadowBias = options.shadowBias;
     timingEnabled = false;

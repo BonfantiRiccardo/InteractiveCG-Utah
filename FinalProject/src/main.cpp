@@ -15,22 +15,18 @@ const char* VIEW_NAMES[VIEW_COUNT] = { "image", "splats per tile (red = 4000)", 
                                        "shadow mask (1 lit, 0 in shadow)", "light map: depth of the meshes (blue near, red far)",
                                        "light map: transmittance of the splats",
                                        "light map: transmittance minus an 8192x8192 translucent map x4 (red more light, green less)" };
-const char* RECEIVER_NAMES[RECEIVERS_COUNT] = { "off", "per splat (R0)", "per pixel (R1)", "per splat and pixel (R2)" };
-const char* CASTER_NAMES[CASTERS_COUNT] = { "off", "translucent map", "alpha clip", "hashed" };
 const float FOV_Y = 50.0f * 3.14159265f / 180.0f;
 
 // Values that the arrow keys change: left and right choose one, up and down change it while held.
-enum Setting { SETTING_AMBIENT, SETTING_CONE, SETTING_BIAS, SETTING_ISO, SETTING_CLIP, SETTING_SAMPLES, SETTING_COUNT };
+enum Setting { SETTING_AMBIENT, SETTING_CONE, SETTING_BIAS, SETTING_COUNT };
 
 const char* HELP_TEXT =
     "W A S D, Q E: move (hold, Shift: faster)   left drag: orbit   right drag, wheel: zoom   R: reset the view\n"
-    "1: teapot at the mouse   2 3 4: point, spot, directional light at the mouse (one light: these change its type)\n"
+    "1: model at the mouse   N: next model   2 3 4: point, spot, directional light at the mouse (one light: these change its type)\n"
     "Ctrl + click: select   Ctrl + left drag: move   Ctrl + right drag: rotate   Ctrl + wheel, Page Up/Down (hold): raise\n"
-    "+ - (hold): size of the selected teapot, otherwise light intensity   C: color   Delete: remove   G: light shape\n"
-    "left and right arrows: choose a setting (ambient, spot cone, shadow bias, iso and clip thresholds, hashed maps)\n"
-    "up and down arrows (hold): change the chosen setting\n"
-    "M: shadows of the meshes on the splats (off, per splat, per pixel, per splat and pixel)\n"
-    "T: shadows of the splats on the meshes (off, translucent map, alpha clip, hashed)\n"
+    "+ - (hold): size of the selected mesh, otherwise light intensity   C: color   Delete: remove   G: light shape\n"
+    "left and right arrows: choose a setting (ambient, spot cone, shadow bias)   up and down arrows (hold): change it\n"
+    "M: shadows of the meshes on the splats on or off   T: shadows of the splats on the meshes on or off\n"
     "Tab: tile or quad renderer   V, Shift + V: next or previous view   O: peak or center   B: tight or 3 sigma bounds\n"
     "F1: keys   F2: screenshot   P: timings   F5: self-test   F6: reload shaders   F8: resolution   Esc: quit";
 
@@ -47,6 +43,7 @@ bool   mouseOnObjects = false;          // Ctrl was held when the button went do
 bool   mouseDragged = false;            // the mouse has moved since the button went down
 cy::Vec3f grabOffset;                   // object position minus the grabbed point, so the object does not jump to the cursor
 int    setting = SETTING_AMBIENT;       // the setting that the up and down arrows change
+int    newModel = 0;                    // index in MODELS of the meshes that key 1 adds
 bool   showHelp = false;
 GLuint framePairs[2];                   // pairs sorted and pairs requested in the previous frame
 double frameMs = 0;                     // smoothed time between frames
@@ -73,10 +70,14 @@ Camera currentCamera() {
                              (position - sceneCenter).Length() + sceneExtent);
 }
 
-// The tile renderer is active when it is selected, and also for the debug views and the shadows that only it can produce.
+// The tile renderer is active when it is selected, and also for the debug views that only it can produce.
 bool tilesActive() {
-    return options.useTiles || options.debugView == VIEW_TILE_LOAD || options.debugView == VIEW_DEPTH ||
-           options.receivers >= RECEIVERS_PIXEL;
+    return options.useTiles || options.debugView == VIEW_TILE_LOAD || options.debugView == VIEW_DEPTH;
+}
+
+// How the meshes shadow the splats, which depends on the renderer.
+const char* meshShadowMode() {
+    return !options.meshShadows ? "off" : tilesActive() ? "per splat and pixel (R2)" : "per splat (R0)";
 }
 
 // Sets the render size: the window size, or a fixed 16:9 size shown scaled in the window.
@@ -90,6 +91,11 @@ cy::Vec2f windowToRender(int x, int y) {
     float scale = std::min((float)windowWidth / screen.width, (float)windowHeight / screen.height);
     return cy::Vec2f((x + 0.5f - 0.5f * (windowWidth - screen.width * scale)) / scale,
                      (windowHeight - y - 0.5f - 0.5f * (windowHeight - screen.height * scale)) / scale);
+}
+
+// Palette color of a new mesh. Models with their own colors start white, so that their colors show unchanged.
+int defaultColor(int model) {
+    return MODELS[model].materials ? 0 : PALETTE_SIZE - 1;
 }
 
 bool insideImage(cy::Vec2f p) {
@@ -141,8 +147,9 @@ void addObject(ObjectType type, int x, int y) {
     object.rotation = cy::Matrix3f(right, sceneUp ^ right, sceneUp);    // local x to the right, local z up
     if (type == OBJECT_MESH) {
         object.size = 0.06f * distance;
-        object.color = PALETTE_SIZE - 1;
-        object.position = point + sceneUp * (shapes[type].base * object.size);
+        object.model = newModel;
+        object.color = defaultColor(newModel);
+        object.position = point + sceneUp * (shapeOf(object).base * object.size);
     } else {
         ambient = 0.3f;                                         // dim the capture so that the new light shows
         object.size = 0.03f * distance;
@@ -153,6 +160,20 @@ void addObject(ObjectType type, int x, int y) {
     }
     objects.push_back(object);
     selected = (int)objects.size() - 1;
+}
+
+// Switches to the next model that was loaded: the selected mesh, or with no mesh selected, the meshes that key 1 adds.
+// A selected mesh keeps its size and, when upright, the height of its lowest point. It gets the default color of the model.
+void nextModel() {
+    bool mesh = selected >= 0 && objects[selected].type == OBJECT_MESH;
+    int& model = mesh ? objects[selected].model : newModel;
+    int oldModel = model;
+    float oldBase = modelShapes[model].base;
+    do model = (model + 1) % (int)MODELS.size(); while (modelShapes[model].count == 0);
+    if (!mesh || model == oldModel) return;
+    SceneObject& object = objects[selected];
+    object.position += sceneUp * ((modelShapes[model].base - oldBase) * object.size);
+    object.color = defaultColor(model);
 }
 
 void removeSelected() {
@@ -173,9 +194,6 @@ void changeSetting(float amount) {
     if (setting == SETTING_AMBIENT) ambient = std::clamp(ambient + 0.5f * amount, 0.0f, 2.0f);
     if (setting == SETTING_CONE && light >= 0) objects[light].cone = std::clamp(objects[light].cone + 20 * amount, 4.0f, 80.0f);
     if (setting == SETTING_BIAS) options.shadowBias = std::clamp(options.shadowBias + 2 * amount, 0.0f, 8.0f);
-    if (setting == SETTING_ISO) options.isoThreshold = std::clamp(options.isoThreshold + 0.25f * amount, 0.05f, 0.95f);
-    if (setting == SETTING_CLIP) options.clipThreshold = std::clamp(options.clipThreshold + 0.25f * amount, 0.05f, 0.95f);
-    if (setting == SETTING_SAMPLES) options.hashedSamples = std::clamp(options.hashedSamples * std::exp2(2 * amount), 1.0f, 64.0f);
 }
 
 // Rounds the settings to the values shown, so that the ambient 1.00 turns relighting off and the maps match the text.
@@ -184,9 +202,6 @@ void roundSettings() {
     if (light >= 0) objects[light].cone = std::round(objects[light].cone);
     ambient = std::round(ambient * 100) / 100;
     options.shadowBias = std::round(options.shadowBias * 10) / 10;
-    options.isoThreshold = std::round(options.isoThreshold * 100) / 100;
-    options.clipThreshold = std::round(options.clipThreshold * 100) / 100;
-    options.hashedSamples = std::round(options.hashedSamples);
 }
 
 // True while the key is down and this window has the keyboard focus. Takes a Windows virtual key code.
@@ -221,7 +236,7 @@ void updateHeldKeys(float dt) {
 void printTimings() {
     std::printf("\n%s renderer, %dx%d, %s bounds, shadows of the meshes on the splats %s, of the splats on the meshes %s\n",
                 tilesActive() ? "tile" : "quad", screen.width, screen.height, options.tightBounds ? "tight" : "3 sigma",
-                RECEIVER_NAMES[options.receivers], CASTER_NAMES[options.casters]);
+                meshShadowMode(), options.splatShadows ? "on" : "off");
     std::printf("%d splats, %u pairs, %.2f ms per frame (%.1f fps)\n", splatCount, framePairs[0], frameMs, 1000.0 / frameMs);
     for (int pass = 0; pass < PASS_COUNT; pass++) std::printf("  %-12s %6.2f ms\n", PASS_NAMES[pass], passMs[pass]);
     std::printf("buffers: %.0f MB\n", gpuBytes / 1048576.0);
@@ -258,16 +273,13 @@ void drawText() {
     char selection[96] = "nothing", settings[SETTING_COUNT][32], text[2048];
     if (selected >= 0) {
         const SceneObject& object = objects[selected];
-        if (object.type == OBJECT_MESH) std::snprintf(selection, sizeof(selection), "teapot, size %.2f", object.size);
+        if (object.type == OBJECT_MESH) std::snprintf(selection, sizeof(selection), "%s, size %.2f", MODELS[object.model].name, object.size);
         else std::snprintf(selection, sizeof(selection), "%s, intensity %.2f", OBJECT_NAMES[object.type], object.intensity);
     }
     std::snprintf(settings[SETTING_AMBIENT], 32, "ambient %.2f", ambient);
     if (light >= 0) std::snprintf(settings[SETTING_CONE], 32, "spot cone %.0f", objects[light].cone);
     else std::snprintf(settings[SETTING_CONE], 32, "spot cone -");
     std::snprintf(settings[SETTING_BIAS], 32, "shadow bias %.1f", options.shadowBias);
-    std::snprintf(settings[SETTING_ISO], 32, "iso threshold %.2f", options.isoThreshold);
-    std::snprintf(settings[SETTING_CLIP], 32, "clip threshold %.2f", options.clipThreshold);
-    std::snprintf(settings[SETTING_SAMPLES], 32, "hashed maps %.0f", options.hashedSamples);
     std::string settingLine;        // the chosen setting in brackets
     for (int i = 0; i < SETTING_COUNT; i++)
         settingLine += i == setting ? "[" + std::string(settings[i]) + "]   " : " " + std::string(settings[i]) + "    ";
@@ -282,14 +294,14 @@ void drawText() {
                   "shadows of the meshes on the splats: %s   of the splats on the meshes: %s\n"
                   "%d splats   %u pairs%s   %.1f ms per frame (%.0f fps)\n"
                   "%s ms\n"
-                  "%d objects   selected: %s\n"
+                  "%d objects   selected: %s   key 1 adds: %s\n"
                   "settings: %s\n"
                   "%s",
                   tilesActive() ? "tile" : "quad", screen.width, screen.height, options.tightBounds ? "tight" : "3 sigma",
-                  VIEW_NAMES[options.debugView], options.peakDepth ? "peak" : "center", RECEIVER_NAMES[options.receivers],
-                  CASTER_NAMES[options.casters], splatCount, framePairs[0],
+                  VIEW_NAMES[options.debugView], options.peakDepth ? "peak" : "center", meshShadowMode(),
+                  options.splatShadows ? "on" : "off", splatCount, framePairs[0],
                   framePairs[1] > framePairs[0] ? " (more do not fit in memory)" : "", frameMs, 1000.0 / frameMs, timings.c_str(),
-                  (int)objects.size(), selection, settingLine.c_str(), showHelp ? HELP_TEXT : "F1: keys");
+                  (int)objects.size(), selection, MODELS[newModel].name, settingLine.c_str(), showHelp ? HELP_TEXT : "F1: keys");
     glUseProgram(0);
     for (int shadow = 1; shadow >= 0; shadow--) {      // black text one pixel off, then white text on top
         glColor3f(1.0f - shadow, 1.0f - shadow, 1.0f - shadow);
@@ -320,6 +332,7 @@ void myDisplay() {
     Camera camera = currentCamera();
     RenderOptions shown = options;         // options of this frame: the active renderer, the selection and the depth scales
     shown.useTiles = tilesActive();
+    shown.meshShadows = options.meshShadows && lightMaps.valid;
     shown.selectedId = selected + 1;
     shown.depthRange = 2 * distance;
     shown.lightDepthRange = lightMaps.casterDepths;
@@ -328,7 +341,6 @@ void myDisplay() {
     if (shown.debugView == VIEW_DIFFERENCE) {     // the other renderer first, without timers
         RenderOptions other = shown;
         other.useTiles = !shown.useTiles;
-        other.receivers = std::min(shown.receivers, (int)RECEIVERS_SPLAT);
         timingEnabled = false;
         renderSplats(camera, screen, other);
         timingEnabled = true;
@@ -361,11 +373,12 @@ void myKeyboard(unsigned char key, int x, int y) {
         case 27: glutLeaveMainLoop(); break;
         case 'r': resetCamera(); break;
         case '1': case '2': case '3': case '4': addObject(ObjectType(key - '1'), x, y); break;
+        case 'n': nextModel(); break;
         case 'c': if (chosen >= 0) objects[chosen].color = (objects[chosen].color + 1) % PALETTE_SIZE; break;
         case 127: case 8: removeSelected(); break;
         case 'g': showLightShapes = !showLightShapes; break;
-        case 'm': options.receivers = (options.receivers + 1) % RECEIVERS_COUNT; break;
-        case 't': options.casters = (options.casters + 1) % CASTERS_COUNT; break;
+        case 'm': options.meshShadows = !options.meshShadows; break;
+        case 't': options.splatShadows = !options.splatShadows; break;
         case 'o': options.peakDepth = !options.peakDepth; break;
         case 'v': options.debugView = (options.debugView + (key == 'V' ? VIEW_COUNT - 1 : 1)) % VIEW_COUNT; break;
         case '\t': options.useTiles = !options.useTiles; break;

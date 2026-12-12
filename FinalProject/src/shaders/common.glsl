@@ -2,6 +2,7 @@ const int   TILE_SIZE  = 16;            // tile side in pixels
 const uint  SORT_BLOCK = 4096u;         // pairs sorted by one workgroup
 const uint  SCAN_BLOCK = 1024u;         // values summed by one thread
 const float ALPHA_MIN  = 1.0 / 255.0;   // smallest alpha that is blended
+const float ISO_T      = 0.5;           // the visible surface of the splats is where the transmittance falls below this
 const float NO_MESH    = 1e30;          // mesh depth of the pixels without a mesh
 const float PEAK_RANGE = 0.05;          // the peak depth of a splat stays within this fraction of its center depth
 
@@ -9,13 +10,10 @@ const float PEAK_RANGE = 0.05;          // the peak depth of a splat stays withi
 const int VIEW_IMAGE = 0, VIEW_TILE_LOAD = 1, VIEW_DIFFERENCE = 2, VIEW_NORMALS = 3, VIEW_FLATNESS = 4, VIEW_LIGHT = 5,
           VIEW_DEPTH = 6, VIEW_SHADOW_MASK = 7, VIEW_LIGHT_DEPTH = 8, VIEW_TRANSMITTANCE = 9, VIEW_TRANSMITTANCE_ERROR = 10;
 
-// How the meshes shadow the splats, in the order of renderer.h.
-const int RECEIVERS_OFF = 0, RECEIVERS_SPLAT = 1, RECEIVERS_PIXEL = 2, RECEIVERS_SPLAT_PIXEL = 3;
-
 // Texture units, image units and uniform blocks, as in renderer.h.
 const int UNIT_IMAGE = 0, UNIT_OTHER_IMAGE = 1, UNIT_MESH_COLOR = 2, UNIT_MESH_INFO = 3, UNIT_SURFACE = 4, UNIT_LIGHT_DEPTH = 5,
-          UNIT_LIGHT_TRANSMITTANCE = 6, UNIT_LIGHT_DEPTH_VALUES = 7, UNIT_REFERENCE_TRANSMITTANCE = 8;
-const int IMAGE_COLOR = 0, IMAGE_SURFACE = 1, IMAGE_HASHED = 2, IMAGE_TRANSMITTANCE = 3;
+          UNIT_LIGHT_TRANSMITTANCE = 6, UNIT_LIGHT_DEPTH_VALUES = 7, UNIT_REFERENCE_TRANSMITTANCE = 8, UNIT_MESH_TEXTURE = 9;
+const int IMAGE_COLOR = 0, IMAGE_SURFACE = 1;
 const int BLOCK_LIGHTS = 0;
 
 // A splat projected to the screen, written by preprocess.comp. Update RECORD_FLOATS in renderer.h when it changes.
@@ -24,7 +22,7 @@ struct Record {
     vec4 conicOpacity;    // xyz: inverse 2D covariance (a, b, c), w: opacity
     vec4 colorDepth;      // rgb: color seen from the camera, a: view depth
     vec2 depthSlope;      // change of the peak depth per pixel away from the mean
-    uvec2 direct;         // share of the color that the light adds, as three half floats (R1 and R2)
+    uvec2 direct;         // share of the color that the light adds, as three half floats (R2)
 };
 
 //     std430 gives float and uint arrays a 4-byte stride so they match packed C++ arrays
@@ -62,8 +60,8 @@ layout(std430, binding = 14) buffer ScanSums         { uint   scanSum[]; };
 #endif
 #ifdef USE_MESH
 struct MeshVertex {
-    vec4 position;      // in the space of its shape
-    vec4 normal;
+    vec4 position;      // xyz: in the space of its shape, w: texture u
+    vec4 normal;        // xyz: normal, w: texture v
 };
 layout(std430, binding = 16) buffer MeshVertices     { MeshVertex meshVertex[]; };    // all shapes, one after the other
 #endif
