@@ -14,19 +14,22 @@ const char* VIEW_NAMES[VIEW_COUNT] = { "image", "splats per tile (red = 4000)", 
                                        "normals", "flatness", "light without the captured colors", "surface depth",
                                        "shadow mask (1 lit, 0 in shadow)", "light map: depth of the meshes (blue near, red far)",
                                        "light map: transmittance of the splats",
-                                       "light map: transmittance minus an 8192x8192 translucent map x4 (red more light, green less)" };
+                                       "light map: transmittance minus an 8192x8192 translucent map x4 (red more light, green less)",
+                                       "splat map: depth of the splat surface (blue near, red far)" };
+const char* METHOD_NAMES[SPLAT_METHODS] = { "off", "iso-depth map" };
 const float FOV_Y = 50.0f * 3.14159265f / 180.0f;
 
 // Values that the arrow keys change: left and right choose one, up and down change it while held.
-enum Setting { SETTING_AMBIENT, SETTING_CONE, SETTING_BIAS, SETTING_COUNT };
+enum Setting { SETTING_AMBIENT, SETTING_CONE, SETTING_BIAS, SETTING_SPLAT_BIAS, SETTING_COUNT };
 
 const char* HELP_TEXT =
     "W A S D, Q E: move (hold, Shift: faster)   left drag: orbit   right drag, wheel: zoom   R: reset the view\n"
     "1: model at the mouse   N: next model   2 3 4: point, spot, directional light at the mouse (one light: these change its type)\n"
     "Ctrl + click: select   Ctrl + left drag: move   Ctrl + right drag: rotate   Ctrl + wheel, Page Up/Down (hold): raise\n"
     "+ - (hold): size of the selected mesh, otherwise light intensity   C: color   Delete: remove   G: light shape\n"
-    "left and right arrows: choose a setting (ambient, spot cone, shadow bias)   up and down arrows (hold): change it\n"
+    "left and right arrows: choose a setting (ambient, spot cone, shadow bias, splat bias)   up and down arrows (hold): change it\n"
     "M: shadows of the meshes on the splats on or off   T: shadows of the splats on the meshes on or off\n"
+    "L: shadows of the splats on each other (off, iso-depth map)\n"
     "Tab: tile or quad renderer   V, Shift + V: next or previous view   O: peak or center   B: tight or 3 sigma bounds\n"
     "F1: keys   F2: screenshot   P: timings   F5: self-test   F6: reload shaders   F8: resolution   Esc: quit";
 
@@ -194,6 +197,7 @@ void changeSetting(float amount) {
     if (setting == SETTING_AMBIENT) ambient = std::clamp(ambient + 0.5f * amount, 0.0f, 2.0f);
     if (setting == SETTING_CONE && light >= 0) objects[light].cone = std::clamp(objects[light].cone + 20 * amount, 4.0f, 80.0f);
     if (setting == SETTING_BIAS) options.shadowBias = std::clamp(options.shadowBias + 2 * amount, 0.0f, 8.0f);
+    if (setting == SETTING_SPLAT_BIAS) options.splatBias = std::clamp(options.splatBias + 0.1f * amount, 0.0f, 0.5f);
 }
 
 // Rounds the settings to the values shown, so that the ambient 1.00 turns relighting off and the maps match the text.
@@ -202,6 +206,7 @@ void roundSettings() {
     if (light >= 0) objects[light].cone = std::round(objects[light].cone);
     ambient = std::round(ambient * 100) / 100;
     options.shadowBias = std::round(options.shadowBias * 10) / 10;
+    options.splatBias = std::round(options.splatBias * 100) / 100;
 }
 
 // True while the key is down and this window has the keyboard focus. Takes a Windows virtual key code.
@@ -234,9 +239,10 @@ void updateHeldKeys(float dt) {
 
 // Prints the state of the renderer and the smoothed timings to the console.
 void printTimings() {
-    std::printf("\n%s renderer, %dx%d, %s bounds, shadows of the meshes on the splats %s, of the splats on the meshes %s\n",
+    std::printf("\n%s renderer, %dx%d, %s bounds, shadows of the meshes on the splats %s, of the splats on the meshes %s, "
+                "on each other %s\n",
                 tilesActive() ? "tile" : "quad", screen.width, screen.height, options.tightBounds ? "tight" : "3 sigma",
-                meshShadowMode(), options.splatShadows ? "on" : "off");
+                meshShadowMode(), options.splatShadows ? "on" : "off", METHOD_NAMES[options.splatMethod]);
     std::printf("%d splats, %u pairs, %.2f ms per frame (%.1f fps)\n", splatCount, framePairs[0], frameMs, 1000.0 / frameMs);
     for (int pass = 0; pass < PASS_COUNT; pass++) std::printf("  %-12s %6.2f ms\n", PASS_NAMES[pass], passMs[pass]);
     std::printf("buffers: %.0f MB\n", gpuBytes / 1048576.0);
@@ -280,6 +286,7 @@ void drawText() {
     if (light >= 0) std::snprintf(settings[SETTING_CONE], 32, "spot cone %.0f", objects[light].cone);
     else std::snprintf(settings[SETTING_CONE], 32, "spot cone -");
     std::snprintf(settings[SETTING_BIAS], 32, "shadow bias %.1f", options.shadowBias);
+    std::snprintf(settings[SETTING_SPLAT_BIAS], 32, "splat bias %.2f", options.splatBias);
     std::string settingLine;        // the chosen setting in brackets
     for (int i = 0; i < SETTING_COUNT; i++)
         settingLine += i == setting ? "[" + std::string(settings[i]) + "]   " : " " + std::string(settings[i]) + "    ";
@@ -291,7 +298,7 @@ void drawText() {
     }
     std::snprintf(text, sizeof(text),
                   "%s renderer   %dx%d   %s bounds   view: %s   splats meet meshes at their %s\n"
-                  "shadows of the meshes on the splats: %s   of the splats on the meshes: %s\n"
+                  "shadows of the meshes on the splats: %s   of the splats on the meshes: %s   of the splats on each other: %s\n"
                   "%d splats   %u pairs%s   %.1f ms per frame (%.0f fps)\n"
                   "%s ms\n"
                   "%d objects   selected: %s   key 1 adds: %s\n"
@@ -299,7 +306,7 @@ void drawText() {
                   "%s",
                   tilesActive() ? "tile" : "quad", screen.width, screen.height, options.tightBounds ? "tight" : "3 sigma",
                   VIEW_NAMES[options.debugView], options.peakDepth ? "peak" : "center", meshShadowMode(),
-                  options.splatShadows ? "on" : "off", splatCount, framePairs[0],
+                  options.splatShadows ? "on" : "off", METHOD_NAMES[options.splatMethod], splatCount, framePairs[0],
                   framePairs[1] > framePairs[0] ? " (more do not fit in memory)" : "", frameMs, 1000.0 / frameMs, timings.c_str(),
                   (int)objects.size(), selection, MODELS[newModel].name, settingLine.c_str(), showHelp ? HELP_TEXT : "F1: keys");
     glUseProgram(0);
@@ -322,17 +329,20 @@ void myDisplay() {
 
     // read the results of the previous frame and grow the sort buffers if its pairs did not fit
     updateTimers();
-    if (frameIndex > 0) glGetNamedBufferSubData(frameInfoBuffer, 0, sizeof(framePairs), framePairs);
-    if (framePairs[1] > pairCapacity && pairCapacity < MAX_PAIRS)
-        allocateSortBuffers((GLuint)std::min<uint64_t>(MAX_PAIRS, (uint64_t)framePairs[1] * 5 / 4));
+    if (frameIndex > 0) fitSortBuffers(framePairs);
 
     trackSceneChanges();
     updateLightMaps(lightMaps, options, sceneCenter, sceneExtent);
     if (options.debugView == VIEW_TRANSMITTANCE_ERROR && lightMaps.valid) updateReferenceMaps(options, sceneCenter, sceneExtent);
+    int light = lightIndex();
+    bool splatMapUsed = options.splatMethod != SPLATS_OFF && light >= 0 && objects[light].type != OBJECT_POINT_LIGHT;
+    if (splatMapUsed) updateSplatMap(sceneCenter, sceneRadius, sceneExtent);
     Camera camera = currentCamera();
     RenderOptions shown = options;         // options of this frame: the active renderer, the selection and the depth scales
     shown.useTiles = tilesActive();
     shown.meshShadows = options.meshShadows && lightMaps.valid;
+    if (splatMapUsed) shown.splatDepthRange = splatMap.depthRange;
+    else shown.splatMethod = SPLATS_OFF;
     shown.selectedId = selected + 1;
     shown.depthRange = 2 * distance;
     shown.lightDepthRange = lightMaps.casterDepths;
@@ -379,6 +389,7 @@ void myKeyboard(unsigned char key, int x, int y) {
         case 'g': showLightShapes = !showLightShapes; break;
         case 'm': options.meshShadows = !options.meshShadows; break;
         case 't': options.splatShadows = !options.splatShadows; break;
+        case 'l': options.splatMethod = (options.splatMethod + 1) % SPLAT_METHODS; break;
         case 'o': options.peakDepth = !options.peakDepth; break;
         case 'v': options.debugView = (options.debugView + (key == 'V' ? VIEW_COUNT - 1 : 1)) % VIEW_COUNT; break;
         case '\t': options.useTiles = !options.useTiles; break;
@@ -394,7 +405,7 @@ void mySpecialKeys(int key, int x, int y) {
         case GLUT_KEY_F2: screenshotRequested = true; break;
         case GLUT_KEY_F5: selfTest(); break;
         case GLUT_KEY_F6: std::printf(buildPrograms() ? "shaders reloaded\n" : "shader errors\n");
-                          lightMaps.version = referenceMaps.version = ~0u; break;
+                          lightMaps.version = referenceMaps.version = ~0u; splatMap.built = false; break;
         case GLUT_KEY_F8: fixedHeight = fixedHeight == 0 ? 720 : fixedHeight == 720 ? 1080 : fixedHeight == 1080 ? 1440 : 0;
                           applyResolution(); break;
         case GLUT_KEY_LEFT: setting = (setting + SETTING_COUNT - 1) % SETTING_COUNT; break;

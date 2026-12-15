@@ -72,6 +72,10 @@ struct LightBlock {
     unsigned hasLightMaps;          // the light casts shadows through the light maps of shadows.h
     float    lightBias;             // distance that a point moves toward the light before a lookup, divided by its w
     float    lightMapMatrix[16];    // world space to light map coordinates, column-major
+    float    splatMapMatrix[16];    // the same for the splat map of shadows.h, which covers the scene
+    float    splatMapDepth[4];      // dot with (point, 1): view depth of a point in the splat map
+    float    splatBias;             // distance that a splat moves toward the light before a lookup in the splat map
+    float    padding[3];            // the size of the block is a multiple of 16 bytes
 };
 
 std::vector<SceneObject> objects;

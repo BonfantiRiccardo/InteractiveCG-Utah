@@ -19,12 +19,14 @@ uniform float focal;                // as in preprocess.comp
 uniform bool  orthographic;
 
 const bool meshShadows = MESH_SHADOWS;      // the meshes shadow each splat at its peak (R2). renderer.h sets it and the #version
+const int  splatMethod = SPLAT_METHOD;      // how the splats shadow each other, also at the peak
+const bool shadows = meshShadows || splatMethod != SPLATS_OFF;
 const uint BATCH = 256u;                    // splats loaded per round, one by each thread
 shared vec2 batchMean[BATCH];
 shared vec4 batchConicOpacity[BATCH];
 shared vec4 batchColorDepth[BATCH];
 shared vec2 batchSlope[BATCH];
-shared vec3 batchDirect[BATCH];             // share of the color that the light adds, for the mesh shadows
+shared vec3 batchDirect[BATCH];             // share of the color that the light adds, for the shadows
 shared uint finishedPixels;
 
 // World position of the point at a view depth on the ray through the center of a pixel.
@@ -57,7 +59,7 @@ void main() {
             batchConicOpacity[lane] = r.conicOpacity;
             batchColorDepth[lane] = r.colorDepth;
             batchSlope[lane] = r.depthSlope.xy;
-            if (meshShadows) batchDirect[lane] = vec3(unpackHalf2x16(r.direct.x), unpackHalf2x16(r.direct.y).x);
+            if (shadows) batchDirect[lane] = vec3(unpackHalf2x16(r.direct.x), unpackHalf2x16(r.direct.y).x);
         }
         barrier();          // wait for all threads to load their splat, so the batch is complete
 
@@ -77,9 +79,9 @@ void main() {
             if (peakDepth && peak >= meshDepth && depth * (1.0 + PEAK_RANGE) >= meshDepth) continue;
             if (T * (1.0 - alpha) < 0.0001) { finished = true; break; }
             vec3 c = batchColorDepth[j].rgb;
-            if (meshShadows && batchDirect[j] != vec3(0.0)) {    // shadow at the peak of this splat
+            if (shadows && batchDirect[j] != vec3(0.0)) {    // shadow at the peak of this splat
                 float point = clamp(peak, depth * (1.0 - PEAK_RANGE), depth * (1.0 + PEAK_RANGE));
-                c -= (1.0 - meshVisibility(worldPoint(pixel, point))) * batchDirect[j];
+                c -= (1.0 - splatVisibility(worldPoint(pixel, point), meshShadows, splatMethod)) * batchDirect[j];
             }
             color += c * alpha * T;
             T *= 1.0 - alpha;

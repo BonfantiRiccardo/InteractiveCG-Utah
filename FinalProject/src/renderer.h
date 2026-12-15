@@ -32,18 +32,23 @@ enum Indirect { INDIRECT_SORT = 0, INDIRECT_RANGES = 3, INDIRECT_DRAW = 6, INDIR
 
 // Texture units, image units and uniform blocks, as in shaders/common.glsl.
 enum TextureUnit { UNIT_IMAGE, UNIT_OTHER_IMAGE, UNIT_MESH_COLOR, UNIT_MESH_INFO, UNIT_SURFACE, UNIT_LIGHT_DEPTH,
-                   UNIT_LIGHT_TRANSMITTANCE, UNIT_LIGHT_DEPTH_VALUES, UNIT_REFERENCE_TRANSMITTANCE, UNIT_MESH_TEXTURE };
+                   UNIT_LIGHT_TRANSMITTANCE, UNIT_LIGHT_DEPTH_VALUES, UNIT_REFERENCE_TRANSMITTANCE, UNIT_MESH_TEXTURE,
+                   UNIT_SPLAT_DEPTH };
 enum ImageUnit { IMAGE_COLOR, IMAGE_SURFACE };
 enum UniformBlock { BLOCK_LIGHTS };
 
-enum Pass { PASS_LIGHT_DEPTH, PASS_LIGHT_SPLATS, PASS_MESHES, PASS_PREPROCESS, PASS_SCAN, PASS_DUPLICATE, PASS_SORT,
-            PASS_RANGES, PASS_RENDER, PASS_COUNT };
-const char* PASS_NAMES[PASS_COUNT] = { "light depth", "light splats", "meshes", "preprocess", "scan", "duplicate", "sort",
-                                       "ranges", "render" };
+enum Pass { PASS_LIGHT_DEPTH, PASS_LIGHT_SPLATS, PASS_SPLAT_MAP, PASS_MESHES, PASS_PREPROCESS, PASS_SCAN, PASS_DUPLICATE,
+            PASS_SORT, PASS_RANGES, PASS_RENDER, PASS_COUNT };
+const char* PASS_NAMES[PASS_COUNT] = { "light depth", "light splats", "splat map", "meshes", "preprocess", "scan", "duplicate",
+                                       "sort", "ranges", "render" };
 
 // Debug views, in the order of shaders/common.glsl. The views from VIEW_LIGHT_DEPTH on show the light maps.
 enum DebugView { VIEW_IMAGE, VIEW_TILE_LOAD, VIEW_DIFFERENCE, VIEW_NORMALS, VIEW_FLATNESS, VIEW_LIGHT, VIEW_DEPTH,
-                 VIEW_SHADOW_MASK, VIEW_LIGHT_DEPTH, VIEW_TRANSMITTANCE, VIEW_TRANSMITTANCE_ERROR, VIEW_COUNT };
+                 VIEW_SHADOW_MASK, VIEW_LIGHT_DEPTH, VIEW_TRANSMITTANCE, VIEW_TRANSMITTANCE_ERROR, VIEW_SPLAT_DEPTH,
+                 VIEW_COUNT };
+
+// How the splats shadow each other, in the order of shaders/common.glsl.
+enum SplatMethod { SPLATS_OFF, SPLATS_ISO, SPLAT_METHODS };
 
 // A view of the scene. focal is the focal length in pixels for a perspective camera, and the number of pixels per world
 // unit for an orthographic one.
@@ -65,14 +70,17 @@ struct RenderOptions {
     bool  meshShadows = true;       // the meshes shadow the splats: per splat and pixel (R2) with tiles, per splat (R0) with quads
     bool  splatShadows = true;      // the splats shadow the meshes through the translucent map
     bool  mipFilter = false;        // light maps: opacity scaled so that the 0.3 pixel dilation keeps the integral (Mip-Splatting)
+    int   splatMethod = SPLATS_OFF; // how the splats shadow each other, looked up in the same places as the mesh shadows
     float shadowBias = 2;           // texels that a point moves toward the light before a lookup, and a splat away from it
+    float splatBias = 0.1f;         // world units that a splat moves toward the light before a lookup in the splat map
     int   debugView = VIEW_IMAGE;
     int   selectedId = 0;           // id of the object to outline (index + 1), 0 for none
     float depthRange = 1;           // depth shown as red in the depth view
     cy::Vec2f lightDepthRange = cy::Vec2f(0, 1);    // map depths shown as blue and red in the light depth view
+    cy::Vec2f splatDepthRange = cy::Vec2f(0, 0);    // view depths shown as blue and red in the splat depth view
 };
 
-// The images and tile ranges of one view, sized for it: the screen, and in later steps the views from the light.
+// The images and tile ranges of one view, sized for it: the screen or the view of the scene from the light.
 struct RenderTarget {
     int    width = 0, height = 0, tilesX = 0, tilesY = 0;
     GLuint tileRangeBuffer = 0;                 // first pair and one past the last pair of each tile
@@ -136,7 +144,7 @@ GLuint finalImage = 0, finalFramebuffer;                // the screen image afte
 cy::GLSLProgram preprocessProgram, scanReduceProgram, scanDownProgram, setupProgram, duplicateProgram, sortHistogramProgram,
                 sortScatterProgram, tileRangesProgram, quadProgram, presentProgram, meshProgram, depthProgram,
                 translucentProgram;
-cy::GLSLProgram tileRenderPrograms[2];                  // the tile renderer compiled without and with the mesh shadows
+cy::GLSLProgram tileRenderPrograms[2][SPLAT_METHODS];   // the tile renderer for each pair of meshShadows and splatMethod
 
 GLuint passQuery[PASS_COUNT];       // GPU timer of each pass
 bool   passTimed[PASS_COUNT];       // the timer ran since its result was last read
@@ -192,7 +200,7 @@ void updateTimers() {
         GLuint64 nanoseconds = 0;
         glGetQueryObjectui64v(passQuery[pass], GL_QUERY_RESULT, &nanoseconds);
         double ms = nanoseconds * 1e-6;
-        passMs[pass] = pass <= PASS_LIGHT_SPLATS ? ms : passMs[pass] + 0.1 * (ms - passMs[pass]);
+        passMs[pass] = pass <= PASS_SPLAT_MAP ? ms : passMs[pass] + 0.1 * (ms - passMs[pass]);
         passTimed[pass] = false;
     }
 }
@@ -218,10 +226,12 @@ bool buildPrograms() {
         { &sortScatterProgram, "shaders/sort_scatter.comp" },    { &tileRangesProgram, "shaders/tile_ranges.comp" } };
     bool ok = true;
     for (auto& entry : compute) ok = buildCompute(*entry.program, entry.file) && ok;
-    for (int shadows = 0; shadows < 2; shadows++) {
-        std::string header = std::string("#version 460 core\n#define MESH_SHADOWS ") + (shadows ? "true" : "false") + "\n";
-        ok = buildCompute(tileRenderPrograms[shadows], "shaders/tile_render.comp", header.c_str()) && ok;
-    }
+    for (int meshes = 0; meshes < 2; meshes++)
+        for (int method = 0; method < SPLAT_METHODS; method++) {
+            std::string header = std::string("#version 460 core\n#define MESH_SHADOWS ") + (meshes ? "true" : "false") +
+                                 "\n#define SPLAT_METHOD " + std::to_string(method) + "\n";
+            ok = buildCompute(tileRenderPrograms[meshes][method], "shaders/tile_render.comp", header.c_str()) && ok;
+        }
     ok = quadProgram.BuildFilesEx("shaders/quad.vert", "shaders/quad.frag") && ok;
     ok = presentProgram.BuildFilesEx("shaders/present.vert", "shaders/present.frag") && ok;
     ok = meshProgram.BuildFilesEx("shaders/mesh.vert", "shaders/mesh.frag") && ok;
@@ -246,6 +256,15 @@ void allocateSortBuffers(GLuint pairs) {
         count = groups(count, SCAN_BLOCK);
         allocateBuffer(buffer, ((size_t)count + 1) * sizeof(GLuint));
     }
+}
+
+// Reads the pairs sorted and the pairs requested by the last projection. Grows the sort buffers and returns true if they
+// did not fit.
+bool fitSortBuffers(GLuint pairs[2]) {
+    glGetNamedBufferSubData(frameInfoBuffer, 0, 2 * sizeof(GLuint), pairs);
+    if (pairs[1] <= pairCapacity || pairCapacity >= MAX_PAIRS) return false;
+    allocateSortBuffers((GLuint)std::min<uint64_t>(MAX_PAIRS, (uint64_t)pairs[1] * 5 / 4));
+    return true;
 }
 
 // Loads an image file as an sRGB texture with mipmaps, halved until it fits MAX_TEXTURE_SIZE. Returns 0 on failure.
@@ -484,6 +503,7 @@ int projectSplats(const Camera& camera, int width, int height, const RenderOptio
     preprocessProgram["computeColor"] = (int)options.computeColor;
     preprocessProgram["relight"] = int(lightIndex() >= 0 || ambient != 1);
     preprocessProgram["meshShadows"] = (int)options.meshShadows;
+    preprocessProgram["splatMethod"] = options.splatMethod;
     preprocessProgram["mipFilter"] = (int)options.mipFilter;
     preprocessProgram["debugView"] = options.debugView;
     dispatch(preprocessProgram, groups(splatCount, 256));
@@ -540,7 +560,7 @@ void renderSplats(const Camera& camera, const RenderTarget& target, const Render
     if (options.useTiles) {
         glBindImageTexture(IMAGE_COLOR, target.tileImage, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
         glBindImageTexture(IMAGE_SURFACE, target.surfaceImage, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
-        cy::GLSLProgram& tileRender = tileRenderPrograms[options.meshShadows];
+        cy::GLSLProgram& tileRender = tileRenderPrograms[options.meshShadows][options.splatMethod];
         tileRender["viewport"].Set(target.width, target.height);
         tileRender["tilesX"] = target.tilesX;
         tileRender["peakDepth"] = (int)options.peakDepth;
@@ -579,6 +599,7 @@ void present(const RenderOptions& options, int windowWidth, int windowHeight) {
     presentProgram["selectedId"] = options.selectedId;
     presentProgram["depthRange"] = options.depthRange;
     presentProgram["lightDepthRange"] = options.lightDepthRange;
+    presentProgram["splatDepthRange"] = options.splatDepthRange;
     presentProgram.Bind();
     glDrawArrays(GL_TRIANGLES, 0, 3);
 

@@ -11,6 +11,9 @@ layout(std140, binding = BLOCK_LIGHTS) uniform Lights {
     uint  hasLightMaps;     // the light casts shadows through the light maps of shadow.glsl
     float lightBias;        // distance that a point moves toward the light before a lookup, divided by its w
     mat4  lightMapMatrix;   // world space to light map coordinates: xy and depth in [0, 1] after the division by w
+    mat4  splatMapMatrix;   // the same for the splat map, which covers the scene
+    vec4  splatMapDepth;    // dot with (point, 1): view depth of a point in the splat map
+    float splatBias;        // distance that a splat moves toward the light before a lookup in the splat map
 };
 
 // Irradiance from one light at a point, relative to the sky of the capture. Also returns l, the direction toward the light.

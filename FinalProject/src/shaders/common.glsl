@@ -8,11 +8,16 @@ const float PEAK_RANGE = 0.05;          // the peak depth of a splat stays withi
 
 // Debug views, in the order of renderer.h.
 const int VIEW_IMAGE = 0, VIEW_TILE_LOAD = 1, VIEW_DIFFERENCE = 2, VIEW_NORMALS = 3, VIEW_FLATNESS = 4, VIEW_LIGHT = 5,
-          VIEW_DEPTH = 6, VIEW_SHADOW_MASK = 7, VIEW_LIGHT_DEPTH = 8, VIEW_TRANSMITTANCE = 9, VIEW_TRANSMITTANCE_ERROR = 10;
+          VIEW_DEPTH = 6, VIEW_SHADOW_MASK = 7, VIEW_LIGHT_DEPTH = 8, VIEW_TRANSMITTANCE = 9, VIEW_TRANSMITTANCE_ERROR = 10,
+          VIEW_SPLAT_DEPTH = 11;
+
+// How the splats shadow each other, in the order of renderer.h.
+const int SPLATS_OFF = 0, SPLATS_ISO = 1;
 
 // Texture units, image units and uniform blocks, as in renderer.h.
 const int UNIT_IMAGE = 0, UNIT_OTHER_IMAGE = 1, UNIT_MESH_COLOR = 2, UNIT_MESH_INFO = 3, UNIT_SURFACE = 4, UNIT_LIGHT_DEPTH = 5,
-          UNIT_LIGHT_TRANSMITTANCE = 6, UNIT_LIGHT_DEPTH_VALUES = 7, UNIT_REFERENCE_TRANSMITTANCE = 8, UNIT_MESH_TEXTURE = 9;
+          UNIT_LIGHT_TRANSMITTANCE = 6, UNIT_LIGHT_DEPTH_VALUES = 7, UNIT_REFERENCE_TRANSMITTANCE = 8, UNIT_MESH_TEXTURE = 9,
+          UNIT_SPLAT_DEPTH = 10;
 const int IMAGE_COLOR = 0, IMAGE_SURFACE = 1;
 const int BLOCK_LIGHTS = 0;
 
