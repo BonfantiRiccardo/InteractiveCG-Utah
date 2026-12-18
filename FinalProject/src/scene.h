@@ -75,7 +75,8 @@ struct LightBlock {
     float    splatMapMatrix[16];    // the same for the splat map of shadows.h, which covers the scene
     float    splatMapDepth[4];      // dot with (point, 1): view depth of a point in the splat map
     float    splatBias;             // distance that a splat moves toward the light before a lookup in the splat map
-    float    padding[3];            // the size of the block is a multiple of 16 bytes
+    float    layerSpacing;          // size of the first layer of the deep opacity map
+    float    padding[2];            // the size of the block is a multiple of 16 bytes
 };
 
 std::vector<SceneObject> objects;

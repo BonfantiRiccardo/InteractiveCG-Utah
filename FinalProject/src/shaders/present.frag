@@ -11,12 +11,15 @@ layout(binding = UNIT_LIGHT_DEPTH_VALUES) uniform sampler2D lightDepth;    // th
 layout(binding = UNIT_LIGHT_TRANSMITTANCE) uniform sampler2D lightTransmittance;
 layout(binding = UNIT_REFERENCE_TRANSMITTANCE) uniform sampler2D referenceTransmittance;   // translucent map at 8192x8192
 layout(binding = UNIT_SPLAT_DEPTH) uniform sampler2D splatDepth;     // iso-depth map of the splats
+layout(binding = UNIT_LAYER_START) uniform sampler2D layerStart;     // deep opacity map: depth where the splats begin
+layout(binding = UNIT_LAYERS_HIGH) uniform sampler2D layersHigh;     // a: optical depth of all the splats
 uniform int debugView;          // one of the VIEW_ constants of common.glsl
 uniform int tilesX;
 uniform int selectedId;         // id of the selected object, 0 for none
 uniform float depthRange;       // depth shown as red in the depth view
 uniform vec2 lightDepthRange;   // map depths shown as blue and red in the light depth view
-uniform vec2 splatDepthRange;   // view depths shown as blue and red in the splat depth view, 0 without a splat map
+uniform vec2 splatDepthRange;   // view depths shown as blue and red in the splat depth view
+uniform int  splatMethod;       // the splat map that is in use
 
 out vec4 fragColor;
 
@@ -34,10 +37,12 @@ vec3 lightMapView(ivec2 pixel) {
     float side = min(size.x, size.y);
     vec2 uv = (vec2(pixel) + 0.5 - 0.5 * (size - side)) / side;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return vec3(0.0);
-    if (debugView == VIEW_SPLAT_DEPTH) {
-        float surface = texture(splatDepth, uv).r;
-        if (splatDepthRange.y == 0.0) return vec3(0.0);
-        if (surface == 0.0) return vec3(0.0, 0.0, 0.25);
+    if (debugView >= VIEW_SPLAT_DEPTH) {
+        if (splatMethod == SPLATS_OFF) return vec3(0.0);
+        bool layers = splatMethod == SPLATS_OPACITY;
+        float surface = layers ? texture(layerStart, uv).r : texture(splatDepth, uv).r;
+        if (debugView == VIEW_SPLAT_TRANSMITTANCE) return vec3(layers ? exp(-texture(layersHigh, uv).a) : float(surface == 0.0));
+        if (surface == 0.0 || surface == NO_MESH) return vec3(0.0, 0.0, 0.25);
         return heat(clamp((surface - splatDepthRange.x) / (splatDepthRange.y - splatDepthRange.x), 0.0, 1.0));
     }
     if (hasLightMaps == 0u) return vec3(0.0);

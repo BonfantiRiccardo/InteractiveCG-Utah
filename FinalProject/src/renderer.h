@@ -33,7 +33,7 @@ enum Indirect { INDIRECT_SORT = 0, INDIRECT_RANGES = 3, INDIRECT_DRAW = 6, INDIR
 // Texture units, image units and uniform blocks, as in shaders/common.glsl.
 enum TextureUnit { UNIT_IMAGE, UNIT_OTHER_IMAGE, UNIT_MESH_COLOR, UNIT_MESH_INFO, UNIT_SURFACE, UNIT_LIGHT_DEPTH,
                    UNIT_LIGHT_TRANSMITTANCE, UNIT_LIGHT_DEPTH_VALUES, UNIT_REFERENCE_TRANSMITTANCE, UNIT_MESH_TEXTURE,
-                   UNIT_SPLAT_DEPTH };
+                   UNIT_SPLAT_DEPTH, UNIT_LAYER_START, UNIT_LAYERS_LOW, UNIT_LAYERS_HIGH };
 enum ImageUnit { IMAGE_COLOR, IMAGE_SURFACE };
 enum UniformBlock { BLOCK_LIGHTS };
 
@@ -45,10 +45,10 @@ const char* PASS_NAMES[PASS_COUNT] = { "light depth", "light splats", "splat map
 // Debug views, in the order of shaders/common.glsl. The views from VIEW_LIGHT_DEPTH on show the light maps.
 enum DebugView { VIEW_IMAGE, VIEW_TILE_LOAD, VIEW_DIFFERENCE, VIEW_NORMALS, VIEW_FLATNESS, VIEW_LIGHT, VIEW_DEPTH,
                  VIEW_SHADOW_MASK, VIEW_LIGHT_DEPTH, VIEW_TRANSMITTANCE, VIEW_TRANSMITTANCE_ERROR, VIEW_SPLAT_DEPTH,
-                 VIEW_COUNT };
+                 VIEW_SPLAT_TRANSMITTANCE, VIEW_COUNT };
 
 // How the splats shadow each other, in the order of shaders/common.glsl.
-enum SplatMethod { SPLATS_OFF, SPLATS_ISO, SPLAT_METHODS };
+enum SplatMethod { SPLATS_OFF, SPLATS_ISO, SPLATS_OPACITY, SPLAT_METHODS };
 
 // A view of the scene. focal is the focal length in pixels for a perspective camera, and the number of pixels per world
 // unit for an orthographic one.
@@ -73,6 +73,7 @@ struct RenderOptions {
     int   splatMethod = SPLATS_OFF; // how the splats shadow each other, looked up in the same places as the mesh shadows
     float shadowBias = 2;           // texels that a point moves toward the light before a lookup, and a splat away from it
     float splatBias = 0.1f;         // world units that a splat moves toward the light before a lookup in the splat map
+    float layerSpacing = 0.05f;     // deep opacity map: world units of the first layer. Layer k is k times as large
     int   debugView = VIEW_IMAGE;
     int   selectedId = 0;           // id of the object to outline (index + 1), 0 for none
     float depthRange = 1;           // depth shown as red in the depth view
@@ -143,7 +144,7 @@ GLuint finalImage = 0, finalFramebuffer;                // the screen image afte
 
 cy::GLSLProgram preprocessProgram, scanReduceProgram, scanDownProgram, setupProgram, duplicateProgram, sortHistogramProgram,
                 sortScatterProgram, tileRangesProgram, quadProgram, presentProgram, meshProgram, depthProgram,
-                translucentProgram;
+                translucentProgram, opacityProgram;
 cy::GLSLProgram tileRenderPrograms[2][SPLAT_METHODS];   // the tile renderer for each pair of meshShadows and splatMethod
 
 GLuint passQuery[PASS_COUNT];       // GPU timer of each pass
@@ -237,6 +238,7 @@ bool buildPrograms() {
     ok = meshProgram.BuildFilesEx("shaders/mesh.vert", "shaders/mesh.frag") && ok;
     ok = depthProgram.BuildFilesEx("shaders/mesh.vert", "shaders/depth.frag") && ok;
     ok = translucentProgram.BuildFilesEx("shaders/translucent.vert", "shaders/translucent.frag") && ok;
+    ok = opacityProgram.BuildFilesEx("shaders/translucent.vert", "shaders/opacity.frag") && ok;
     return ok;
 }
 
@@ -600,6 +602,7 @@ void present(const RenderOptions& options, int windowWidth, int windowHeight) {
     presentProgram["depthRange"] = options.depthRange;
     presentProgram["lightDepthRange"] = options.lightDepthRange;
     presentProgram["splatDepthRange"] = options.splatDepthRange;
+    presentProgram["splatMethod"] = options.splatMethod;
     presentProgram.Bind();
     glDrawArrays(GL_TRIANGLES, 0, 3);
 

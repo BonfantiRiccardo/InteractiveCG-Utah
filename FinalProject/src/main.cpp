@@ -15,21 +15,22 @@ const char* VIEW_NAMES[VIEW_COUNT] = { "image", "splats per tile (red = 4000)", 
                                        "shadow mask (1 lit, 0 in shadow)", "light map: depth of the meshes (blue near, red far)",
                                        "light map: transmittance of the splats",
                                        "light map: transmittance minus an 8192x8192 translucent map x4 (red more light, green less)",
-                                       "splat map: depth of the splat surface (blue near, red far)" };
-const char* METHOD_NAMES[SPLAT_METHODS] = { "off", "iso-depth map" };
+                                       "splat map: depth where the splats begin to block the light (blue near, red far)",
+                                       "splat map: transmittance of all splats" };
+const char* METHOD_NAMES[SPLAT_METHODS] = { "off", "iso-depth map", "deep opacity map" };
 const float FOV_Y = 50.0f * 3.14159265f / 180.0f;
 
 // Values that the arrow keys change: left and right choose one, up and down change it while held.
-enum Setting { SETTING_AMBIENT, SETTING_CONE, SETTING_BIAS, SETTING_SPLAT_BIAS, SETTING_COUNT };
+enum Setting { SETTING_AMBIENT, SETTING_CONE, SETTING_BIAS, SETTING_SPLAT_BIAS, SETTING_LAYERS, SETTING_COUNT };
 
 const char* HELP_TEXT =
     "W A S D, Q E: move (hold, Shift: faster)   left drag: orbit   right drag, wheel: zoom   R: reset the view\n"
     "1: model at the mouse   N: next model   2 3 4: point, spot, directional light at the mouse (one light: these change its type)\n"
     "Ctrl + click: select   Ctrl + left drag: move   Ctrl + right drag: rotate   Ctrl + wheel, Page Up/Down (hold): raise\n"
     "+ - (hold): size of the selected mesh, otherwise light intensity   C: color   Delete: remove   G: light shape\n"
-    "left and right arrows: choose a setting (ambient, spot cone, shadow bias, splat bias)   up and down arrows (hold): change it\n"
+    "left and right arrows: choose a setting (ambient, cone, biases, layer spacing)   up and down arrows (hold): change it\n"
     "M: shadows of the meshes on the splats on or off   T: shadows of the splats on the meshes on or off\n"
-    "L: shadows of the splats on each other (off, iso-depth map)\n"
+    "L: shadows of the splats on each other (off, iso-depth map, deep opacity map)\n"
     "Tab: tile or quad renderer   V, Shift + V: next or previous view   O: peak or center   B: tight or 3 sigma bounds\n"
     "F1: keys   F2: screenshot   P: timings   F5: self-test   F6: reload shaders   F8: resolution   Esc: quit";
 
@@ -198,6 +199,7 @@ void changeSetting(float amount) {
     if (setting == SETTING_CONE && light >= 0) objects[light].cone = std::clamp(objects[light].cone + 20 * amount, 4.0f, 80.0f);
     if (setting == SETTING_BIAS) options.shadowBias = std::clamp(options.shadowBias + 2 * amount, 0.0f, 8.0f);
     if (setting == SETTING_SPLAT_BIAS) options.splatBias = std::clamp(options.splatBias + 0.1f * amount, 0.0f, 0.5f);
+    if (setting == SETTING_LAYERS) options.layerSpacing = std::clamp(options.layerSpacing + 0.1f * amount, 0.01f, 0.5f);
 }
 
 // Rounds the settings to the values shown, so that the ambient 1.00 turns relighting off and the maps match the text.
@@ -207,6 +209,7 @@ void roundSettings() {
     ambient = std::round(ambient * 100) / 100;
     options.shadowBias = std::round(options.shadowBias * 10) / 10;
     options.splatBias = std::round(options.splatBias * 100) / 100;
+    options.layerSpacing = std::round(options.layerSpacing * 100) / 100;
 }
 
 // True while the key is down and this window has the keyboard focus. Takes a Windows virtual key code.
@@ -287,6 +290,7 @@ void drawText() {
     else std::snprintf(settings[SETTING_CONE], 32, "spot cone -");
     std::snprintf(settings[SETTING_BIAS], 32, "shadow bias %.1f", options.shadowBias);
     std::snprintf(settings[SETTING_SPLAT_BIAS], 32, "splat bias %.2f", options.splatBias);
+    std::snprintf(settings[SETTING_LAYERS], 32, "layer spacing %.2f", options.layerSpacing);
     std::string settingLine;        // the chosen setting in brackets
     for (int i = 0; i < SETTING_COUNT; i++)
         settingLine += i == setting ? "[" + std::string(settings[i]) + "]   " : " " + std::string(settings[i]) + "    ";
@@ -336,7 +340,7 @@ void myDisplay() {
     if (options.debugView == VIEW_TRANSMITTANCE_ERROR && lightMaps.valid) updateReferenceMaps(options, sceneCenter, sceneExtent);
     int light = lightIndex();
     bool splatMapUsed = options.splatMethod != SPLATS_OFF && light >= 0 && objects[light].type != OBJECT_POINT_LIGHT;
-    if (splatMapUsed) updateSplatMap(sceneCenter, sceneRadius, sceneExtent);
+    if (splatMapUsed) updateSplatMap(options, sceneCenter, sceneRadius, sceneExtent);
     Camera camera = currentCamera();
     RenderOptions shown = options;         // options of this frame: the active renderer, the selection and the depth scales
     shown.useTiles = tilesActive();

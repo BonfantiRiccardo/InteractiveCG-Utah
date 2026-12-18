@@ -14,6 +14,7 @@ layout(std140, binding = BLOCK_LIGHTS) uniform Lights {
     mat4  splatMapMatrix;   // the same for the splat map, which covers the scene
     vec4  splatMapDepth;    // dot with (point, 1): view depth of a point in the splat map
     float splatBias;        // distance that a splat moves toward the light before a lookup in the splat map
+    float layerSpacing;     // size of the first layer of the deep opacity map in world units. Layer k is k times as large
 };
 
 // Irradiance from one light at a point, relative to the sky of the capture. Also returns l, the direction toward the light.
