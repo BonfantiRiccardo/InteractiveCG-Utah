@@ -1,0 +1,46 @@
+#version 460 core
+#define USE_SPLATS
+#define USE_RECORDS
+#define USE_PAIRS
+#define USE_TILES
+#define USE_SPLAT_LIGHT
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+uniform uint  firstSplat;       // the splats are computed in several steps
+uniform uint  splatCount;
+uniform mat4  view;             // of the light
+uniform vec4  eye;              // position of the light and 1, or the direction toward it and 0
+uniform bool  orthographic;
+uniform ivec2 viewport;         // size of the light view
+uniform int   tilesX;
+uniform float focal;            // as in preprocess.comp
+uniform float splatBias;        // distance that a splat moves toward the light before the comparison
+
+// Light that reaches the mean of one splat past all splats in front of it, without the splat itself. It walks the sorted
+// list of the tile that holds the mean, front to back. Splats outside the light view stay lit.
+void main() {
+    uint i = firstSplat + gl_GlobalInvocationID.x;
+    if (i >= splatCount) return;
+    splatLight[i] = 1.0;
+    vec3 position = splatPosition[i].xyz;
+    vec3 p = (view * vec4(position + normalize(eye.xyz - position * eye.w) * splatBias, 1.0)).xyz;
+    float depth = -p.z;
+    if (depth <= 0.0) return;
+    vec2 pixel = round(focal * p.xy / (orthographic ? 1.0 : depth) + 0.5 * vec2(viewport - 1));
+    if (any(lessThan(pixel, vec2(0.0))) || any(greaterThanEqual(pixel, vec2(viewport)))) return;
+
+    ivec2 tile = ivec2(pixel) / TILE_SIZE;
+    uvec2 range = tileRange[tile.y * tilesX + tile.x];
+    float T = 1.0;
+    for (uint k = range.x; k < range.y && T > 0.0001; k++) {
+        uint j = sortValue[k];
+        float center = record[j].colorDepth.a;
+        if (center * (1.0 - PEAK_RANGE) > 1.001 * depth) break;     // the rest is behind the splat. The sort rounds the depths
+        vec2 offset = pixel - record[j].meanExtent.xy;
+        if (j == i || limitPeak(center + dot(record[j].depthSlope, offset), center) >= depth) continue;
+        T *= 1.0 - splatAlpha(record[j].conicOpacity, offset);
+    }
+    splatLight[i] = T;
+}

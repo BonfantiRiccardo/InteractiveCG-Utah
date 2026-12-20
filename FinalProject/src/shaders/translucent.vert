@@ -22,7 +22,7 @@ void main() {
     conicOpacity = r.conicOpacity;
     float depth = r.colorDepth.a;
     depthSlope = vec3(depth, r.depthSlope);
-    if (peakDepth) depth = clamp(depth + dot(r.depthSlope.xy, offset), depth * (1.0 - PEAK_RANGE), depth * (1.0 + PEAK_RANGE));
+    if (peakDepth) depth = limitPeak(depth + dot(r.depthSlope.xy, offset), depth);
     depth += bias * (orthographic ? 1.0 : depth);
     vec4 clip = projection * vec4(0.0, 0.0, -depth, 1.0);
     gl_Position = vec4((r.meanExtent.xy + offset + 0.5) / vec2(viewport) * 2.0 - 1.0, clip.z / clip.w, 1.0);

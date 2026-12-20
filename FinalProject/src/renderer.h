@@ -25,7 +25,7 @@ const cy::Vec3f BACKGROUND(0, 0, 0);
 // Shader storage binding points, as numbered in shaders/common.glsl.
 enum Binding { BIND_POSITIONS, BIND_COVARIANCES, BIND_SH, BIND_RECORDS, BIND_OFFSETS, BIND_FRAME_INFO, BIND_INDIRECT, BIND_KEYS,
                BIND_VALUES, BIND_KEYS_OUT, BIND_VALUES_OUT, BIND_HISTOGRAM, BIND_TILE_RANGES, BIND_SCAN_DATA, BIND_SCAN_SUMS,
-               BIND_NORMALS, BIND_MESH_VERTICES };
+               BIND_NORMALS, BIND_MESH_VERTICES, BIND_SPLAT_LIGHT };
 
 // Position of each command in the indirect buffer, as written by setup.comp.
 enum Indirect { INDIRECT_SORT = 0, INDIRECT_RANGES = 3, INDIRECT_DRAW = 6, INDIRECT_SIZE = 10 };
@@ -48,7 +48,7 @@ enum DebugView { VIEW_IMAGE, VIEW_TILE_LOAD, VIEW_DIFFERENCE, VIEW_NORMALS, VIEW
                  VIEW_SPLAT_TRANSMITTANCE, VIEW_COUNT };
 
 // How the splats shadow each other, in the order of shaders/common.glsl.
-enum SplatMethod { SPLATS_OFF, SPLATS_ISO, SPLATS_OPACITY, SPLAT_METHODS };
+enum SplatMethod { SPLATS_OFF, SPLATS_ISO, SPLATS_OPACITY, SPLATS_REFERENCE, SPLAT_METHODS };
 
 // A view of the scene. focal is the focal length in pixels for a perspective camera, and the number of pixels per world
 // unit for an orthographic one.
@@ -70,7 +70,7 @@ struct RenderOptions {
     bool  meshShadows = true;       // the meshes shadow the splats: per splat and pixel (R2) with tiles, per splat (R0) with quads
     bool  splatShadows = true;      // the splats shadow the meshes through the translucent map
     bool  mipFilter = false;        // light maps: opacity scaled so that the 0.3 pixel dilation keeps the integral (Mip-Splatting)
-    int   splatMethod = SPLATS_OFF; // how the splats shadow each other, looked up in the same places as the mesh shadows
+    int   splatMethod = SPLATS_OFF; // how the splats shadow each other
     float shadowBias = 2;           // texels that a point moves toward the light before a lookup, and a splat away from it
     float splatBias = 0.1f;         // world units that a splat moves toward the light before a lookup in the splat map
     float layerSpacing = 0.05f;     // deep opacity map: world units of the first layer. Layer k is k times as large
@@ -136,6 +136,7 @@ RenderTarget screen;                                    // the view shown in the
 
 GLuint positionBuffer, covarianceBuffer, shBuffer, normalBuffer;    // the model
 GLuint meshVertexBuffer, lightBuffer;                   // vertices of the object shapes, light data
+GLuint splatLightBuffer;                                // light that reaches each splat, from the exact reference
 GLuint recordBuffer, offsetBuffer;                      // projected splats, pair count of each splat (then its prefix sum)
 GLuint frameInfoBuffer, indirectBuffer;                 // pair count of the frame, indirect dispatch and draw commands
 GLuint keyBuffer[2], valueBuffer[2], histogramBuffer;   // radix sort: pairs (ping-pong) and digit counts
@@ -144,8 +145,8 @@ GLuint finalImage = 0, finalFramebuffer;                // the screen image afte
 
 cy::GLSLProgram preprocessProgram, scanReduceProgram, scanDownProgram, setupProgram, duplicateProgram, sortHistogramProgram,
                 sortScatterProgram, tileRangesProgram, quadProgram, presentProgram, meshProgram, depthProgram,
-                translucentProgram, opacityProgram;
-cy::GLSLProgram tileRenderPrograms[2][SPLAT_METHODS];   // the tile renderer for each pair of meshShadows and splatMethod
+                translucentProgram, opacityProgram, referenceProgram;
+cy::GLSLProgram tileRenderPrograms[2][SPLATS_REFERENCE];    // for each meshShadows and splatMethod. The reference uses SPLATS_OFF
 
 GLuint passQuery[PASS_COUNT];       // GPU timer of each pass
 bool   passTimed[PASS_COUNT];       // the timer ran since its result was last read
@@ -224,11 +225,12 @@ bool buildPrograms() {
         { &preprocessProgram, "shaders/preprocess.comp" },       { &scanReduceProgram, "shaders/scan_reduce.comp" },
         { &scanDownProgram, "shaders/scan_down.comp" },          { &setupProgram, "shaders/setup.comp" },
         { &duplicateProgram, "shaders/duplicate.comp" },         { &sortHistogramProgram, "shaders/sort_histogram.comp" },
-        { &sortScatterProgram, "shaders/sort_scatter.comp" },    { &tileRangesProgram, "shaders/tile_ranges.comp" } };
+        { &sortScatterProgram, "shaders/sort_scatter.comp" },    { &tileRangesProgram, "shaders/tile_ranges.comp" },
+        { &referenceProgram, "shaders/reference.comp" } };
     bool ok = true;
     for (auto& entry : compute) ok = buildCompute(*entry.program, entry.file) && ok;
     for (int meshes = 0; meshes < 2; meshes++)
-        for (int method = 0; method < SPLAT_METHODS; method++) {
+        for (int method = 0; method < SPLATS_REFERENCE; method++) {
             std::string header = std::string("#version 460 core\n#define MESH_SHADOWS ") + (meshes ? "true" : "false") +
                                  "\n#define SPLAT_METHOD " + std::to_string(method) + "\n";
             ok = buildCompute(tileRenderPrograms[meshes][method], "shaders/tile_render.comp", header.c_str()) && ok;
@@ -358,7 +360,7 @@ bool initRenderer(const SplatData& splats) {
     GLuint* buffers[] = { &positionBuffer, &covarianceBuffer, &shBuffer, &recordBuffer, &offsetBuffer, &frameInfoBuffer,
                           &indirectBuffer, &keyBuffer[0], &keyBuffer[1], &valueBuffer[0], &valueBuffer[1], &histogramBuffer,
                           &scanLevelBuffer[0], &scanLevelBuffer[1], &scanLevelBuffer[2], &normalBuffer, &meshVertexBuffer,
-                          &lightBuffer };
+                          &lightBuffer, &splatLightBuffer };
     for (GLuint* buffer : buffers) glCreateBuffers(1, buffer);
     allocateBuffer(positionBuffer, splats.positions.size() * sizeof(float), splats.positions.data());
     allocateBuffer(covarianceBuffer, splats.covariances.size() * sizeof(float), splats.covariances.data());
@@ -366,6 +368,7 @@ bool initRenderer(const SplatData& splats) {
     allocateBuffer(normalBuffer, splats.normals.size() * sizeof(float), splats.normals.data());
     allocateBuffer(meshVertexBuffer, meshVertices.size() * sizeof(float), meshVertices.data());
     allocateBuffer(lightBuffer, sizeof(LightBlock));
+    allocateBuffer(splatLightBuffer, (size_t)splatCount * sizeof(float));
     allocateBuffer(recordBuffer, (size_t)splatCount * RECORD_FLOATS * sizeof(float));
     allocateBuffer(offsetBuffer, ((size_t)splatCount + 1) * sizeof(GLuint));
     allocateBuffer(frameInfoBuffer, 2 * sizeof(GLuint));
@@ -383,6 +386,7 @@ bool initRenderer(const SplatData& splats) {
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_HISTOGRAM, histogramBuffer);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_NORMALS, normalBuffer);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_MESH_VERTICES, meshVertexBuffer);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_SPLAT_LIGHT, splatLightBuffer);
     glBindBufferBase(GL_UNIFORM_BUFFER, BLOCK_LIGHTS, lightBuffer);
     glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, indirectBuffer);
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, indirectBuffer);
@@ -536,10 +540,10 @@ int projectSplats(const Camera& camera, int width, int height, const RenderOptio
     return depthBits;
 }
 
-// Renders the splats of a view over its meshes, into the tile image (compute tile renderer) or the quad image (instanced quads).
-void renderSplats(const Camera& camera, const RenderTarget& target, const RenderOptions& options) {
-    int depthBits = projectSplats(camera, target.width, target.height, options);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_TILE_RANGES, target.tileRangeBuffer);
+// Projects the splats of a view and sorts their pairs. For the tile renderer it also finds the pairs of each tile.
+void sortSplats(const Camera& camera, int width, int height, GLuint tileRangeBuffer, const RenderOptions& options) {
+    int depthBits = projectSplats(camera, width, height, options);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_TILE_RANGES, tileRangeBuffer);
 
     // run sort pass to sort the splat pairs by depth
     beginPass(PASS_SORT);
@@ -549,11 +553,16 @@ void renderSplats(const Camera& camera, const RenderTarget& target, const Render
     // run ranges pass to compute the range of pairs that cover each tile
     beginPass(PASS_RANGES);
     if (options.useTiles) {
-        glClearNamedBufferData(target.tileRangeBuffer, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
+        glClearNamedBufferData(tileRangeBuffer, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
         tileRangesProgram["depthBits"] = depthBits;
         dispatchIndirect(tileRangesProgram, INDIRECT_RANGES);
     }
     endPass();
+}
+
+// Renders the splats of a view over its meshes, into the tile image (compute tile renderer) or the quad image (instanced quads).
+void renderSplats(const Camera& camera, const RenderTarget& target, const RenderOptions& options) {
+    sortSplats(camera, target.width, target.height, target.tileRangeBuffer, options);
 
     // run render pass to draw the splats into the output image
     beginPass(PASS_RENDER);
@@ -562,7 +571,8 @@ void renderSplats(const Camera& camera, const RenderTarget& target, const Render
     if (options.useTiles) {
         glBindImageTexture(IMAGE_COLOR, target.tileImage, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
         glBindImageTexture(IMAGE_SURFACE, target.surfaceImage, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
-        cy::GLSLProgram& tileRender = tileRenderPrograms[options.meshShadows][options.splatMethod];
+        int method = options.splatMethod == SPLATS_REFERENCE ? SPLATS_OFF : options.splatMethod;
+        cy::GLSLProgram& tileRender = tileRenderPrograms[options.meshShadows][method];
         tileRender["viewport"].Set(target.width, target.height);
         tileRender["tilesX"] = target.tilesX;
         tileRender["peakDepth"] = (int)options.peakDepth;

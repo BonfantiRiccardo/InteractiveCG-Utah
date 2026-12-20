@@ -38,7 +38,7 @@ vec3 lightMapView(ivec2 pixel) {
     vec2 uv = (vec2(pixel) + 0.5 - 0.5 * (size - side)) / side;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return vec3(0.0);
     if (debugView >= VIEW_SPLAT_DEPTH) {
-        if (splatMethod == SPLATS_OFF) return vec3(0.0);
+        if (splatMethod == SPLATS_OFF || splatMethod == SPLATS_REFERENCE) return vec3(0.0);
         bool layers = splatMethod == SPLATS_OPACITY;
         float surface = layers ? texture(layerStart, uv).r : texture(splatDepth, uv).r;
         if (debugView == VIEW_SPLAT_TRANSMITTANCE) return vec3(layers ? exp(-texture(layersHigh, uv).a) : float(surface == 0.0));

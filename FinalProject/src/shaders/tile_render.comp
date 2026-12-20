@@ -67,11 +67,8 @@ void main() {
         uint count = min(BATCH, range.y - first);
         for (uint j = 0u; j < count && !finished; j++) {
             vec2 d = batchMean[j] - vec2(pixel);
-            vec4 conic = batchConicOpacity[j];
-            float power = -0.5 * (conic.x * d.x * d.x + conic.z * d.y * d.y) - conic.y * d.x * d.y;
-            if (power > 0.0) continue;
-            float alpha = min(0.99, conic.w * exp(power));
-            if (alpha < ALPHA_MIN) continue;
+            float alpha = splatAlpha(batchConicOpacity[j], d);
+            if (alpha == 0.0) continue;
             float depth = batchColorDepth[j].a;
             if (depth >= stopDepth) { finished = true; break; }    // sorted by depth: the rest is hidden too
             float peak = depth - dot(batchSlope[j], d);         // depth of the splat's peak along the ray of this pixel
@@ -80,12 +77,12 @@ void main() {
             if (T * (1.0 - alpha) < 0.0001) { finished = true; break; }
             vec3 c = batchColorDepth[j].rgb;
             if (shadows && batchDirect[j] != vec3(0.0)) {    // shadow at the peak of this splat
-                float point = clamp(peak, depth * (1.0 - PEAK_RANGE), depth * (1.0 + PEAK_RANGE));
-                c -= (1.0 - splatVisibility(worldPoint(pixel, point), meshShadows, splatMethod)) * batchDirect[j];
+                vec3 point = worldPoint(pixel, limitPeak(peak, depth));
+                c -= (1.0 - splatVisibility(point, meshShadows, splatMethod)) * batchDirect[j];
             }
             color += c * alpha * T;
             T *= 1.0 - alpha;
-            if (surface == 0.0 && T < ISO_T) surface = clamp(peak, depth * (1.0 - PEAK_RANGE), depth * (1.0 + PEAK_RANGE));
+            if (surface == 0.0 && T < ISO_T) surface = limitPeak(peak, depth);
         }
 
         // all threads leave the loop together, once every pixel of the tile is finished

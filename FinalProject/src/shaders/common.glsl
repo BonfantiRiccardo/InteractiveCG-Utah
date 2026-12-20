@@ -12,7 +12,7 @@ const int VIEW_IMAGE = 0, VIEW_TILE_LOAD = 1, VIEW_DIFFERENCE = 2, VIEW_NORMALS 
           VIEW_SPLAT_DEPTH = 11, VIEW_SPLAT_TRANSMITTANCE = 12;
 
 // How the splats shadow each other, in the order of renderer.h.
-const int SPLATS_OFF = 0, SPLATS_ISO = 1, SPLATS_OPACITY = 2;
+const int SPLATS_OFF = 0, SPLATS_ISO = 1, SPLATS_OPACITY = 2, SPLATS_REFERENCE = 3;
 
 // Layers 1 to 4 and 5 to 8 of the deep opacity map, in units of the layer spacing: their sizes, and where they end.
 const vec4 LAYER_SIZE_LOW = vec4(1.0, 2.0, 3.0, 4.0), LAYER_SIZE_HIGH = vec4(5.0, 6.0, 7.0, 8.0);
@@ -74,6 +74,24 @@ struct MeshVertex {
 };
 layout(std430, binding = 16) buffer MeshVertices     { MeshVertex meshVertex[]; };    // all shapes, one after the other
 #endif
+
+#ifdef USE_SPLAT_LIGHT
+layout(std430, binding = 17) buffer SplatLight       { float  splatLight[]; };        // exact reference: light at each splat
+#endif
+
+// Opacity of a splat at an offset from its mean in pixels, or 0 where it is too faint to blend.
+float splatAlpha(vec4 conicOpacity, vec2 offset) {
+    float power = -0.5 * (conicOpacity.x * offset.x * offset.x + conicOpacity.z * offset.y * offset.y)
+                - conicOpacity.y * offset.x * offset.y;
+    if (power > 0.0) return 0.0;
+    float alpha = min(0.99, conicOpacity.w * exp(power));
+    return alpha < ALPHA_MIN ? 0.0 : alpha;
+}
+
+// Keeps the peak depth of a splat within PEAK_RANGE of the depth of its center.
+float limitPeak(float peak, float depth) {
+    return clamp(peak, depth * (1.0 - PEAK_RANGE), depth * (1.0 + PEAK_RANGE));
+}
 
 // Tiles touched by the bounding box of a splat: xy = first tile, zw = last tile (empty if z < x).
 // Pixel centers have integer coordinates, so pixel i is inside the box when mean - extent <= i <= mean + extent.

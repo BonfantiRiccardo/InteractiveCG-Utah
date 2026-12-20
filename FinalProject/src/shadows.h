@@ -4,6 +4,8 @@
 const int LIGHT_MAP_SIZE = 2048;            // texels on each side of a light map
 const int REFERENCE_MAP_SIZE = 8192;        // the translucent map that the error view compares with
 const int SPLAT_MAP_SIZE = 1024;            // texels on each side of the splat map
+const int SPLAT_REFERENCE_SIZE = 4096;      // texels on each side of the light view of the exact reference
+const int SPLAT_REFERENCE_STEP = 1 << 16;   // splats that the exact reference computes at a time
 
 // The light maps of the spot or directional light: the depth of the meshes and the transmittance of the splats in front
 // of them. They are rebuilt only when an object or one of their settings changes.
@@ -24,8 +26,8 @@ struct LightMaps {
 LightMaps lightMaps, referenceMaps;         // the maps of the light, and the reference of the error view
 GLuint    depthValueSampler;                // reads the depth map without the comparison, for the depth view
 
-// The splats seen from the spot or directional light, for the shadows of the splats on each other: an iso-depth map or a
-// deep opacity map. The splats do not move, so the map is rebuilt only when the light or one of its settings changes.
+// The splats seen from the spot or directional light, for the shadows of the splats on each other: an iso-depth map, a deep
+// opacity map or the exact reference. The splats do not move, so it is rebuilt only when the light or a setting changes.
 struct SplatMap {
     Camera        camera;                   // the view from the light
     cy::Matrix4f  matrix;                   // world space to map coordinates, as in LightMaps
@@ -33,11 +35,11 @@ struct SplatMap {
     GLuint        layerStart = 0;           // deep opacity map: depth where the splats begin, NO_MESH where there are none
     GLuint        layers[2] = {};           // optical depth of the splats in front of the end of layers 1 to 4 and 5 to 8
     GLuint        startFramebuffer = 0, layersFramebuffer = 0;
+    GLuint        tileRangeBuffer = 0;      // exact reference: the splats in front of each tile of the light view
     cy::Vec2f     depthRange;               // view depths shown as blue and red in the splat depth view
     bool          built = false;            // false until the first build, and after a reload of the shaders
-    SceneObject   light;                    // light, method and layer spacing of the last build
-    int           method = SPLATS_OFF;
-    float         layerSpacing = 0;
+    SceneObject   light;                    // light and options of the last build
+    RenderOptions builtWith;
 };
 
 SplatMap splatMap;
@@ -86,6 +88,10 @@ void initLightMaps() {
     glTextureParameteri(splatMap.target.surfaceImage, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
     glTextureParameteri(splatMap.target.surfaceImage, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
     glBindTextureUnit(UNIT_SPLAT_DEPTH, splatMap.target.surfaceImage);
+
+    GLuint tiles = groups(SPLAT_REFERENCE_SIZE, TILE_SIZE);
+    glCreateBuffers(1, &splatMap.tileRangeBuffer);
+    allocateBuffer(splatMap.tileRangeBuffer, (size_t)tiles * tiles * 2 * sizeof(GLuint));
 
     const GLenum outputs[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
     recreateTexture(splatMap.layerStart, GL_R32F, SPLAT_MAP_SIZE, SPLAT_MAP_SIZE);
@@ -270,25 +276,49 @@ void drawDeepOpacityMap(float layerSpacing) {
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);     // the camera preprocess rewrites the records that the quads read
 }
 
-// Rebuilds the splat map if the light, the method or the layer spacing has changed since the last build. A spot light sees
-// its cone. A directional light sees the middle of the scene, with 80% of the splats. Call it every frame with L on.
+// Computes the exact reference from the splats sorted in the light view, a part of the splats at a time. Windows resets the
+// GPU when one piece of work takes longer than two seconds.
+void traceSplatLight(float splatBias) {
+    const Camera& camera = splatMap.camera;
+    referenceProgram["splatCount"] = (GLuint)splatCount;
+    referenceProgram["view"] = camera.view;
+    referenceProgram["eye"] = eyeOf(camera);
+    referenceProgram["orthographic"] = (int)camera.orthographic;
+    referenceProgram["viewport"].Set(SPLAT_REFERENCE_SIZE, SPLAT_REFERENCE_SIZE);
+    referenceProgram["tilesX"] = (int)groups(SPLAT_REFERENCE_SIZE, TILE_SIZE);
+    referenceProgram["focal"] = camera.focal;
+    referenceProgram["splatBias"] = splatBias;
+    for (int first = 0; first < splatCount; first += SPLAT_REFERENCE_STEP) {
+        referenceProgram["firstSplat"] = (GLuint)first;
+        dispatch(referenceProgram, groups(SPLAT_REFERENCE_STEP, 64));
+        glFinish();
+    }
+}
+
+// True when two sets of options give the same splat map. The layer spacing and the bias count only for the methods that
+// build with them.
+bool sameSplatSettings(const RenderOptions& a, const RenderOptions& b) {
+    return a.splatMethod == b.splatMethod && (a.splatMethod != SPLATS_OPACITY || a.layerSpacing == b.layerSpacing) &&
+           (a.splatMethod != SPLATS_REFERENCE || a.splatBias == b.splatBias);
+}
+
+// Rebuilds the splat map if the light or a setting of the map has changed since the last build. A spot light sees its cone.
+// A directional light sees the middle of the scene, with 80% of the splats. Call it every frame with L on.
 void updateSplatMap(const RenderOptions& options, cy::Vec3f sceneCenter, float sceneRadius, float sceneExtent) {
     const SceneObject& light = objects[lightIndex()];
-    bool layers = options.splatMethod == SPLATS_OPACITY;
-    if (splatMap.built && sameObject(splatMap.light, light) && splatMap.method == options.splatMethod &&
-        (!layers || splatMap.layerSpacing == options.layerSpacing)) return;
+    if (splatMap.built && sameObject(splatMap.light, light) && sameSplatSettings(splatMap.builtWith, options)) return;
     splatMap.built = true;
     splatMap.light = light;
-    splatMap.method = options.splatMethod;
-    splatMap.layerSpacing = options.layerSpacing;
+    splatMap.builtWith = options;
+    int size = options.splatMethod == SPLATS_REFERENCE ? SPLAT_REFERENCE_SIZE : SPLAT_MAP_SIZE;
     cy::Vec3f direction = -light.rotation.Column(2), up = light.rotation.Column(1);
     if (light.type == OBJECT_SPOT_LIGHT) {
         float zFar = (light.position - sceneCenter).Length() + sceneExtent;
         splatMap.camera = perspectiveCamera(light.position, light.position + direction, up, 2 * (light.cone + 1) * PI / 180,
-                                            SPLAT_MAP_SIZE, SPLAT_MAP_SIZE, zFar, 0.05f * light.reach);
+                                            size, size, zFar, 0.05f * light.reach);
         splatMap.depthRange = cy::Vec2f(0, 3 * light.reach);
     } else {
-        splatMap.camera = orthographicCamera(sceneCenter, direction, up, sceneRadius, sceneExtent, SPLAT_MAP_SIZE, SPLAT_MAP_SIZE);
+        splatMap.camera = orthographicCamera(sceneCenter, direction, up, sceneRadius, sceneExtent, size, size);
         float middle = (sceneCenter - splatMap.camera.position) % direction;
         splatMap.depthRange = cy::Vec2f(middle - 0.5f * sceneRadius, middle + 0.5f * sceneRadius);
     }
@@ -298,14 +328,17 @@ void updateSplatMap(const RenderOptions& options, cy::Vec3f sceneCenter, float s
     footprints.computeColor = false;
     footprints.meshShadows = false;
     footprints.mipFilter = true;
-    footprints.useTiles = !layers;
+    footprints.useTiles = options.splatMethod != SPLATS_OPACITY;
     GLuint pairs[2];
     beginPass(PASS_SPLAT_MAP);
-    if (layers) {
-        projectSplats(splatMap.camera, SPLAT_MAP_SIZE, SPLAT_MAP_SIZE, footprints);     // one pair per splat always fits
+    if (options.splatMethod == SPLATS_ISO) {
+        do renderSplats(splatMap.camera, splatMap.target, footprints); while (fitSortBuffers(pairs));
+    } else if (options.splatMethod == SPLATS_OPACITY) {
+        projectSplats(splatMap.camera, size, size, footprints);     // one pair per splat always fits
         drawDeepOpacityMap(options.layerSpacing);
     } else {
-        do renderSplats(splatMap.camera, splatMap.target, footprints); while (fitSortBuffers(pairs));
+        do sortSplats(splatMap.camera, size, size, splatMap.tileRangeBuffer, footprints); while (fitSortBuffers(pairs));
+        traceSplatLight(options.splatBias);
     }
     endPass();
 }

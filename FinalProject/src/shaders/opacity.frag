@@ -17,12 +17,9 @@ layout(location = 1) out vec4 high;     // layers 5 to 8
 // Adds the optical depth of a splat, -ln(1 - alpha), to the layer that holds it and to all layers behind that one.
 // A splat in front of the start counts in the first layer, and a splat behind the last layer in the last one.
 void main() {
-    float power = -0.5 * (conicOpacity.x * offset.x * offset.x + conicOpacity.z * offset.y * offset.y)
-                - conicOpacity.y * offset.x * offset.y;
-    float alpha = min(0.99, conicOpacity.w * exp(power));
-    if (power > 0.0 || alpha < (findStart ? START_ALPHA : ALPHA_MIN)) discard;
-    float depth = depthSlope.x;
-    float peak = clamp(depth + dot(depthSlope.yz, offset), depth * (1.0 - PEAK_RANGE), depth * (1.0 + PEAK_RANGE));
+    float alpha = splatAlpha(conicOpacity, offset);
+    if (alpha == 0.0 || (findStart && alpha < START_ALPHA)) discard;
+    float peak = limitPeak(depthSlope.x + dot(depthSlope.yz, offset), depthSlope.x);
     low = vec4(peak);
     if (findStart) return;
     float t = (peak - texelFetch(layerStart, ivec2(gl_FragCoord.xy), 0).r) / layerSpacing;
