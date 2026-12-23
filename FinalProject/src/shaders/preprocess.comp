@@ -23,6 +23,7 @@ uniform bool  mipFilter;        // light maps: opacity scaled so that the dilati
 uniform bool  relight;          // false: keep the captured colors (no light, ambient scale 1)
 uniform bool  meshShadows;      // meshes shadow the splats: per splat here for the quads (R0), per splat and pixel for the tiles (R2)
 uniform int   splatMethod;      // how the splats shadow each other
+uniform bool  splatsPerPixel;   // the tile renderer looks the splat map up (R2), so it is not looked up here
 uniform int   debugView;
 
 // Color of a splat seen along dir: spherical harmonics up to degree 3, as in 3DGS.
@@ -51,20 +52,25 @@ vec3 evaluateSH(uint splat, vec3 dir) {
     return max(color + 0.5, 0.0);
 }
 
+// Fraction of the light that reaches a splat, from the exact reference and the shadows that are looked up per splat (R0).
+float lightPerSplat(uint splat, vec3 position) {
+    float lit = splatVisibility(position, meshShadows && !tileMode, splatsPerPixel ? SPLATS_OFF : splatMethod);
+    return splatMethod == SPLATS_REFERENCE ? lit * splatLight[splat] : lit;
+}
+
 // Relights a splat. Its captured color counts as albedo times the sky light, so the ambient scales the sky and the
 // light adds its own term. The normal is the shortest axis, flipped to face the camera. direct is the light's share.
 vec3 shade(uint splat, vec3 position, vec3 color, out vec3 direct) {
     direct = vec3(0.0);
-    bool shadows = meshShadows || splatMethod == SPLATS_ISO || splatMethod == SPLATS_OPACITY;
-    bool perSplat = shadows && !tileMode, perPixel = shadows && tileMode;     // R0, R2
-    float lit = splatMethod == SPLATS_REFERENCE ? splatLight[splat] : 1.0;    // the reference is always per splat
+    bool perPixel = splatsPerPixel || (meshShadows && tileMode);    // the tile renderer applies shadows (R2)
     vec3 n = splatNormal[splat].xyz;
     if (dot(n, eye.xyz - position * eye.w) < 0.0) n = -n;
     if (debugView == VIEW_NORMALS) return 0.5 + 0.5 * n;
     if (debugView == VIEW_FLATNESS) return vec3(splatNormal[splat].w);
     if (debugView == VIEW_SHADOW_MASK) {        // white times V, here in R0, in the tile renderer in R2
-        if (perPixel) direct = vec3(lit);
-        return vec3(perSplat ? lit * splatVisibility(position, meshShadows, splatMethod) : lit);
+        vec3 lit = vec3(lightPerSplat(splat, position));
+        if (perPixel) direct = lit;
+        return lit;
     }
     if (!relight && debugView != VIEW_LIGHT) return color;
 
@@ -73,8 +79,8 @@ vec3 shade(uint splat, vec3 position, vec3 color, out vec3 direct) {
     if (hasLight != 0u) {
         vec3 l;
         vec3 E = irradiance(light, position, l);
-        float cosine = max(dot(n, l), 0.0) * lit;
-        if (perSplat && cosine > 0.0 && E != vec3(0.0)) cosine *= splatVisibility(position, meshShadows, splatMethod);
+        float cosine = max(dot(n, l), 0.0);
+        if (cosine > 0.0 && E != vec3(0.0)) cosine *= lightPerSplat(splat, position);
         sum += E * cosine;
     }
     vec3 shaded = toSrgb(albedo * sum);

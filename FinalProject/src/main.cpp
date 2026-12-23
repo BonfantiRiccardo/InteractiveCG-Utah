@@ -17,7 +17,8 @@ const char* VIEW_NAMES[VIEW_COUNT] = { "image", "splats per tile (red = 4000)", 
                                        "light map: transmittance minus an 8192x8192 translucent map x4 (red more light, green less)",
                                        "splat map: depth where the splats begin to block the light (blue near, red far)",
                                        "splat map: transmittance of all splats" };
-const char* METHOD_NAMES[SPLAT_METHODS] = { "off", "iso-depth map", "deep opacity map", "exact reference" };
+const char* METHOD_NAMES[SPLAT_METHODS] = { "off", "iso-depth map", "deep opacity map", "exact reference", "exact at rest" };
+const float REST_TIME = 0.25f;          // seconds without a change of the light before the exact shadows are computed
 const float FOV_Y = 50.0f * 3.14159265f / 180.0f;
 
 // Values that the arrow keys change: left and right choose one, up and down change it while held.
@@ -30,7 +31,7 @@ const char* HELP_TEXT =
     "+ - (hold): size of the selected mesh, otherwise light intensity   C: color   Delete: remove   G: light shape\n"
     "left and right arrows: choose a setting (ambient, cone, biases, layer spacing)   up and down arrows (hold): change it\n"
     "M: shadows of the meshes on the splats on or off   T: shadows of the splats on the meshes on or off\n"
-    "L: shadows of the splats on each other (off, iso-depth map, deep opacity map, exact reference)\n"
+    "L: shadows of the splats on each other (off, iso-depth map, deep opacity map, exact reference, exact when the light rests)\n"
     "Tab: tile or quad renderer   V, Shift + V: next or previous view   O: peak or center   B: tight or 3 sigma bounds\n"
     "F1: keys   F2: screenshot   P: timings   F5: self-test   F6: reload shaders   F8: resolution   Esc: quit";
 
@@ -321,6 +322,20 @@ void drawText() {
     }
 }
 
+// True when the light and the splat bias have not changed for REST_TIME. The time does not count while the mouse holds the
+// light. Call it every frame with a splat map, with the time of the frame in seconds.
+bool lightRests(float dt) {
+    static SceneObject last = {};
+    static float lastBias = 0, rest = 0;
+    const SceneObject& light = objects[lightIndex()];
+    bool held = mouseOnObjects && mouseButton >= 0 && selected == lightIndex();
+    if (!sameObject(last, light) || lastBias != options.splatBias) rest = 0;
+    else if (!held) rest += dt;
+    last = light;
+    lastBias = options.splatBias;
+    return rest >= REST_TIME;
+}
+
 // My display callback: renders a frame, presents it, draws the text and swaps the buffers.
 void myDisplay() {
     static auto lastTime = std::chrono::steady_clock::now();
@@ -340,9 +355,14 @@ void myDisplay() {
     if (options.debugView == VIEW_TRANSMITTANCE_ERROR && lightMaps.valid) updateReferenceMaps(options, sceneCenter, sceneExtent);
     int light = lightIndex();
     bool splatMapUsed = options.splatMethod != SPLATS_OFF && light >= 0 && objects[light].type != OBJECT_POINT_LIGHT;
-    if (splatMapUsed) updateSplatMap(options, sceneCenter, sceneRadius, sceneExtent);
     Camera camera = currentCamera();
-    RenderOptions shown = options;         // options of this frame: the active renderer, the selection and the depth scales
+    RenderOptions shown = options;         // options of this frame: the active renderer and splat map, the selection, the depth scales
+    bool resting = splatMapUsed && lightRests(dt);
+    if (options.splatMethod == SPLATS_AT_REST) {
+        shown.splatMethod = resting ? SPLATS_REFERENCE : SPLATS_OPACITY;
+        shown.splatsPerSplat = true;
+    }
+    if (splatMapUsed) updateSplatMap(shown, sceneCenter, sceneRadius, sceneExtent);
     shown.useTiles = tilesActive();
     shown.meshShadows = options.meshShadows && lightMaps.valid;
     if (splatMapUsed) shown.splatDepthRange = splatMap.depthRange;

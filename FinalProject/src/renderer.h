@@ -48,7 +48,7 @@ enum DebugView { VIEW_IMAGE, VIEW_TILE_LOAD, VIEW_DIFFERENCE, VIEW_NORMALS, VIEW
                  VIEW_SPLAT_TRANSMITTANCE, VIEW_COUNT };
 
 // How the splats shadow each other, in the order of shaders/common.glsl.
-enum SplatMethod { SPLATS_OFF, SPLATS_ISO, SPLATS_OPACITY, SPLATS_REFERENCE, SPLAT_METHODS };
+enum SplatMethod { SPLATS_OFF, SPLATS_ISO, SPLATS_OPACITY, SPLATS_REFERENCE, SPLATS_AT_REST, SPLAT_METHODS };
 
 // A view of the scene. focal is the focal length in pixels for a perspective camera, and the number of pixels per world
 // unit for an orthographic one.
@@ -70,7 +70,8 @@ struct RenderOptions {
     bool  meshShadows = true;       // the meshes shadow the splats: per splat and pixel (R2) with tiles, per splat (R0) with quads
     bool  splatShadows = true;      // the splats shadow the meshes through the translucent map
     bool  mipFilter = false;        // light maps: opacity scaled so that the 0.3 pixel dilation keeps the integral (Mip-Splatting)
-    int   splatMethod = SPLATS_OFF; // how the splats shadow each other
+    int   splatMethod = SPLATS_OFF; // how the splats shadow each other. main.cpp turns SPLATS_AT_REST into one of the others
+    bool  splatsPerSplat = false;   // look the splat map up once per splat (R0) in the tile renderer too
     float shadowBias = 2;           // texels that a point moves toward the light before a lookup, and a splat away from it
     float splatBias = 0.1f;         // world units that a splat moves toward the light before a lookup in the splat map
     float layerSpacing = 0.05f;     // deep opacity map: world units of the first layer. Layer k is k times as large
@@ -146,7 +147,7 @@ GLuint finalImage = 0, finalFramebuffer;                // the screen image afte
 cy::GLSLProgram preprocessProgram, scanReduceProgram, scanDownProgram, setupProgram, duplicateProgram, sortHistogramProgram,
                 sortScatterProgram, tileRangesProgram, quadProgram, presentProgram, meshProgram, depthProgram,
                 translucentProgram, opacityProgram, referenceProgram;
-cy::GLSLProgram tileRenderPrograms[2][SPLATS_REFERENCE];    // for each meshShadows and splatMethod. The reference uses SPLATS_OFF
+cy::GLSLProgram tileRenderPrograms[2][SPLATS_REFERENCE];    // for each meshShadows and methodPerPixel
 
 GLuint passQuery[PASS_COUNT];       // GPU timer of each pass
 bool   passTimed[PASS_COUNT];       // the timer ran since its result was last read
@@ -488,6 +489,12 @@ void renderMeshes(const Camera& camera, const RenderTarget& target, cy::Vec3f up
     endPass();
 }
 
+// The splat map that the tile renderer looks up per splat and pixel (R2). It is SPLATS_OFF when each splat has one value.
+int methodPerPixel(const RenderOptions& options) {
+    bool perSplat = !options.useTiles || options.splatsPerSplat || options.splatMethod == SPLATS_REFERENCE;
+    return perSplat ? SPLATS_OFF : options.splatMethod;
+}
+
 // Projects the splats of a view and writes their pairs, not yet sorted: one for each tile that a splat touches, or one
 // for each visible splat for the quads. Returns the number of low key bits that hold the depth.
 int projectSplats(const Camera& camera, int width, int height, const RenderOptions& options) {
@@ -510,6 +517,7 @@ int projectSplats(const Camera& camera, int width, int height, const RenderOptio
     preprocessProgram["relight"] = int(lightIndex() >= 0 || ambient != 1);
     preprocessProgram["meshShadows"] = (int)options.meshShadows;
     preprocessProgram["splatMethod"] = options.splatMethod;
+    preprocessProgram["splatsPerPixel"] = int(methodPerPixel(options) != SPLATS_OFF);
     preprocessProgram["mipFilter"] = (int)options.mipFilter;
     preprocessProgram["debugView"] = options.debugView;
     dispatch(preprocessProgram, groups(splatCount, 256));
@@ -571,8 +579,7 @@ void renderSplats(const Camera& camera, const RenderTarget& target, const Render
     if (options.useTiles) {
         glBindImageTexture(IMAGE_COLOR, target.tileImage, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
         glBindImageTexture(IMAGE_SURFACE, target.surfaceImage, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
-        int method = options.splatMethod == SPLATS_REFERENCE ? SPLATS_OFF : options.splatMethod;
-        cy::GLSLProgram& tileRender = tileRenderPrograms[options.meshShadows][method];
+        cy::GLSLProgram& tileRender = tileRenderPrograms[options.meshShadows][methodPerPixel(options)];
         tileRender["viewport"].Set(target.width, target.height);
         tileRender["tilesX"] = target.tilesX;
         tileRender["peakDepth"] = (int)options.peakDepth;
