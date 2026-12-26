@@ -23,7 +23,8 @@ const int UNIT_IMAGE = 0, UNIT_OTHER_IMAGE = 1, UNIT_MESH_COLOR = 2, UNIT_MESH_I
           UNIT_LIGHT_TRANSMITTANCE = 6, UNIT_LIGHT_DEPTH_VALUES = 7, UNIT_REFERENCE_TRANSMITTANCE = 8, UNIT_MESH_TEXTURE = 9,
           UNIT_SPLAT_DEPTH = 10, UNIT_LAYER_START = 11, UNIT_LAYERS_LOW = 12, UNIT_LAYERS_HIGH = 13;
 const int IMAGE_COLOR = 0, IMAGE_SURFACE = 1;
-const int BLOCK_LIGHTS = 0;
+const int BLOCK_LIGHTS = 0, BLOCK_SPLAT_MODELS = 1;
+const int MAX_SPLAT_MODELS = 8;         // as in scene.h
 
 // A splat projected to the screen, written by preprocess.comp. Update RECORD_FLOATS in renderer.h when it changes.
 struct Record {
@@ -42,6 +43,21 @@ layout(std430, binding = 0)  buffer SplatPositions   { vec4   splatPosition[]; }
 layout(std430, binding = 1)  buffer SplatCovariances { float  splatCovariance[]; };   // 6 per splat: xx xy xz yy yz zz
 layout(std430, binding = 2)  buffer SplatSH          { uint   splatSH[]; };           // 24 per splat: 48 half floats
 layout(std430, binding = 15) buffer SplatNormals     { vec4   splatNormal[]; };       // xyz: shortest axis, w: flatness
+
+// The splats of the environment come first and stay in place. Those of each model follow, and move with it.
+layout(std140, binding = BLOCK_SPLAT_MODELS) uniform SplatModels {
+    mat4  modelToWorld[MAX_SPLAT_MODELS];
+    uvec4 splatModel[MAX_SPLAT_MODELS];     // x: one past the last splat, y: 1 if in the scene
+    uvec4 environment;                      // x: number of splats, y: 1 if trained with the Mip filter
+};
+
+// Index of the model that a splat belongs to, or -1 for the environment.
+int modelOf(uint splat) {
+    if (splat < environment.x) return -1;
+    int model = 0;
+    while (splat >= splatModel[model].x) model++;
+    return model;
+}
 #endif
 #ifdef USE_RECORDS
 layout(std430, binding = 3)  buffer Records          { Record record[]; };

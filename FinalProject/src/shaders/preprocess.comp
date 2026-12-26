@@ -60,10 +60,9 @@ float lightPerSplat(uint splat, vec3 position) {
 
 // Relights a splat. Its captured color counts as albedo times the sky light, so the ambient scales the sky and the
 // light adds its own term. The normal is the shortest axis, flipped to face the camera. direct is the light's share.
-vec3 shade(uint splat, vec3 position, vec3 color, out vec3 direct) {
+vec3 shade(uint splat, vec3 position, vec3 n, vec3 color, out vec3 direct) {
     direct = vec3(0.0);
     bool perPixel = splatsPerPixel || (meshShadows && tileMode);    // the tile renderer applies shadows (R2)
-    vec3 n = splatNormal[splat].xyz;
     if (dot(n, eye.xyz - position * eye.w) < 0.0) n = -n;
     if (debugView == VIEW_NORMALS) return 0.5 + 0.5 * n;
     if (debugView == VIEW_FLATNESS) return vec3(splatNormal[splat].w);
@@ -94,8 +93,14 @@ void main() {
     if (i >= splatCount) return;
     splatOffset[i] = 0u;
 
-    vec3  position = splatPosition[i].xyz;
+    vec3  position = splatPosition[i].xyz, normal = splatNormal[i].xyz;
     float opacity  = splatPosition[i].w;
+    int   model    = modelOf(i);
+    if (model >= 0) {
+        if (splatModel[model].y == 0u) return;
+        position = (modelToWorld[model] * vec4(position, 1.0)).xyz;
+        normal = normalize(mat3(modelToWorld[model]) * normal);
+    }
     vec3  p = (view * vec4(position, 1.0)).xyz;
     float depth = -p.z;
     if (depth < zNear || opacity < ALPHA_MIN) return;
@@ -109,6 +114,7 @@ void main() {
                   focal * q.x / (depth * depth), focal * q.y / (depth * depth), -1.0);
     if (orthographic) J = mat3(focal, 0.0, 0.0, 0.0, focal, 0.0, 0.0, 0.0, -1.0);     // exact, the same for every splat
     mat3 T = J * mat3(view);
+    if (model >= 0) T = T * mat3(modelToWorld[model]);
     uint k = i * 6u;
     mat3 S = mat3(splatCovariance[k],      splatCovariance[k + 1u], splatCovariance[k + 2u],
                   splatCovariance[k + 1u], splatCovariance[k + 3u], splatCovariance[k + 4u],
@@ -117,7 +123,7 @@ void main() {
     float a = cov[0][0] + 0.3, b = cov[0][1], c = cov[1][1] + 0.3;
     float det = a * c - b * b;
     if (det <= 0.0) return;
-    if (mipFilter) {
+    if (mipFilter || model >= 0 || environment.y != 0u) {
         opacity *= sqrt(max(cov[0][0] * cov[1][1] - b * b, 0.0) / det);
         if (opacity < ALPHA_MIN) return;
     }
@@ -145,7 +151,12 @@ void main() {
     record[i].meanExtent   = vec4(mean, extent);
     record[i].conicOpacity = vec4(conic, opacity);
     vec3 direct = vec3(0.0);
-    vec3 color = computeColor ? shade(i, position, evaluateSH(i, normalize(position * eye.w - eye.xyz)), direct) : vec3(0.0);
+    vec3 color = vec3(0.0);
+    if (computeColor) {
+        vec3 dir = normalize(position * eye.w - eye.xyz);
+        if (model >= 0) dir = normalize(dir * mat3(modelToWorld[model]));
+        color = shade(i, position, normal, evaluateSH(i, dir), direct);
+    }
     record[i].colorDepth   = vec4(color, depth);
     record[i].depthSlope   = slope;
     record[i].direct       = uvec2(packHalf2x16(direct.rg), packHalf2x16(vec2(direct.b, 0.0)));

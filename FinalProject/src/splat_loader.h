@@ -16,8 +16,10 @@ struct SplatData {
     std::vector<float>    covariances;  // 6 per splat: xx xy xz yy yz zz
     std::vector<float>    normals;      // 4 per splat: shortest axis, flatness (1: a disc, 0: no shortest axis)
     std::vector<uint32_t> sh;           // 24 per splat: 16 RGB coefficients as 48 half floats
+    bool mip = false;                   // trained with the 2D Mip filter, which scales the opacity for the pixel dilation
     cy::Vec3f center, up;               // center of the dense part of the scene, estimated up direction
     float radius = 1, extent = 1;       // distances from the center that contain 80% and 100% of the splats
+    bool  flat = true;                  // the scene spreads along the ground, otherwise it is enclosed, such as a courtyard
 };
 
 // Converts a float to a 16-bit half float, rounded to nearest. Too small becomes 0, too large the largest half.
@@ -32,7 +34,8 @@ uint16_t floatToHalf(float value) {
     return uint16_t((sign | (uint32_t(exponent) << 10) | (mantissa >> 13)) + ((mantissa >> 12) & 1u));
 }
 
-// Estimates the scene center, size and up direction from the splat positions
+// Estimates the scene center, size and up direction from the splat positions. A scene that is not flat gets -y as up, which
+// most captures use.
 void estimateFrame(SplatData& splats) {
     int n = splats.count;
     const float* p = splats.positions.data();
@@ -70,15 +73,17 @@ void estimateFrame(SplatData& splats) {
     // The ground is flat, so up is the direction of least variance. That is the smallest eigenvector of cov,
     // found by power iteration as the largest eigenvector of trace * I - cov.
     double trace = cov[0][0] + cov[1][1] + cov[2][2];
-    double up[3] = { 1, 1, 1 };
+    double up[3] = { 1, 1, 1 }, largest = 0;
     for (int iteration = 0; iteration < 200; iteration++) {
         double next[3], length = 0;
         for (int a = 0; a < 3; a++) {
             next[a] = trace * up[a] - (cov[a][0] * up[0] + cov[a][1] * up[1] + cov[a][2] * up[2]);
             length += next[a] * next[a];
         }
-        for (int a = 0; a < 3; a++) up[a] = next[a] / std::sqrt(length);
+        largest = std::sqrt(length);
+        for (int a = 0; a < 3; a++) up[a] = next[a] / largest;
     }
+    double alongUp = trace - largest;       // variance along up. The other two directions share the rest
     splats.up = cy::Vec3f((float)up[0], (float)up[1], (float)up[2]);
 
     // more of the scene lies above the ground than below it, so the heights are skewed toward up
@@ -91,10 +96,12 @@ void estimateFrame(SplatData& splats) {
         if (distance[i] < splats.radius) skew += height * height * height;
     }
     if (skew < 0) splats.up = -splats.up;
+    splats.flat = alongUp < 0.25 * 0.5 * (trace - alongUp);
+    if (!splats.flat) splats.up = cy::Vec3f(0, -1, 0);
 }
 
 // Reads a 3DGS .ply file and converts each splat: sigmoid of the opacity, covariance from scale and rotation,
-// half-float SH coefficients.
+// half-float SH coefficients. Files with the property opacity_linear store the opacity itself.
 bool loadPly(const char* filename, SplatData& splats) {
     std::ifstream file(filename, std::ios::binary);
     if (!file) { std::cerr << "Cannot open " << filename << std::endl; return false; }
@@ -109,11 +116,14 @@ bool loadPly(const char* filename, SplatData& splats) {
         if (word == "format") { words >> word; littleEndian = word == "binary_little_endian"; }
         if (word == "element") words >> word >> splats.count;
         if (word == "property") { words >> type >> word; names.push_back(word); allFloat = allFloat && type == "float"; }
+        if (word == "comment") { words >> type >> word; splats.mip = splats.mip || (type == "SplatRenderMode:" && word == "mip"); }
     }
     auto indexOf = [&](const char* name) { return int(std::find(names.begin(), names.end(), name) - names.begin()); };
     int stride = (int)names.size();     // floats per splat
     int ix = indexOf("x"), idc = indexOf("f_dc_0"), irest = indexOf("f_rest_0"), iopacity = indexOf("opacity");
     int iscale = indexOf("scale_0"), irot = indexOf("rot_0");
+    bool linearOpacity = iopacity == stride;
+    if (linearOpacity) iopacity = indexOf("opacity_linear");
     if (!littleEndian || !allFloat || splats.count <= 0 || std::max({ ix, idc, iopacity, iscale, irot }) >= stride) {
         std::cerr << filename << " is not a 3DGS .ply file" << std::endl;
         return false;
@@ -141,7 +151,7 @@ bool loadPly(const char* filename, SplatData& splats) {
             position[0] = v[ix];
             position[1] = v[ix + 1];
             position[2] = v[ix + 2];
-            position[3] = 1.0f / (1.0f + std::exp(-v[iopacity]));
+            position[3] = linearOpacity ? v[iopacity] : 1.0f / (1.0f + std::exp(-v[iopacity]));
 
             // covariance = M M^T with M = R S: R from the normalized quaternion (w, x, y, z), S = diag(exp(scale))
             float w = v[irot], x = v[irot + 1], y = v[irot + 2], z = v[irot + 3];
@@ -174,6 +184,5 @@ bool loadPly(const char* filename, SplatData& splats) {
             for (int j = 0; j < 24; j++) splats.sh[24 * i + j] = half[2 * j] | (uint32_t(half[2 * j + 1]) << 16);
         }
     }
-    estimateFrame(splats);
     return true;
 }

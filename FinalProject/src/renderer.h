@@ -35,7 +35,7 @@ enum TextureUnit { UNIT_IMAGE, UNIT_OTHER_IMAGE, UNIT_MESH_COLOR, UNIT_MESH_INFO
                    UNIT_LIGHT_TRANSMITTANCE, UNIT_LIGHT_DEPTH_VALUES, UNIT_REFERENCE_TRANSMITTANCE, UNIT_MESH_TEXTURE,
                    UNIT_SPLAT_DEPTH, UNIT_LAYER_START, UNIT_LAYERS_LOW, UNIT_LAYERS_HIGH };
 enum ImageUnit { IMAGE_COLOR, IMAGE_SURFACE };
-enum UniformBlock { BLOCK_LIGHTS };
+enum UniformBlock { BLOCK_LIGHTS, BLOCK_SPLAT_MODELS };
 
 enum Pass { PASS_LIGHT_DEPTH, PASS_LIGHT_SPLATS, PASS_SPLAT_MAP, PASS_MESHES, PASS_PREPROCESS, PASS_SCAN, PASS_DUPLICATE,
             PASS_SORT, PASS_RANGES, PASS_RENDER, PASS_COUNT };
@@ -138,6 +138,7 @@ RenderTarget screen;                                    // the view shown in the
 GLuint positionBuffer, covarianceBuffer, shBuffer, normalBuffer;    // the model
 GLuint meshVertexBuffer, lightBuffer;                   // vertices of the object shapes, light data
 GLuint splatLightBuffer;                                // light that reaches each splat, from the exact reference
+GLuint splatModelBuffer;                                // places of the splat models
 GLuint recordBuffer, offsetBuffer;                      // projected splats, pair count of each splat (then its prefix sum)
 GLuint frameInfoBuffer, indirectBuffer;                 // pair count of the frame, indirect dispatch and draw commands
 GLuint keyBuffer[2], valueBuffer[2], histogramBuffer;   // radix sort: pairs (ping-pong) and digit counts
@@ -361,7 +362,7 @@ bool initRenderer(const SplatData& splats) {
     GLuint* buffers[] = { &positionBuffer, &covarianceBuffer, &shBuffer, &recordBuffer, &offsetBuffer, &frameInfoBuffer,
                           &indirectBuffer, &keyBuffer[0], &keyBuffer[1], &valueBuffer[0], &valueBuffer[1], &histogramBuffer,
                           &scanLevelBuffer[0], &scanLevelBuffer[1], &scanLevelBuffer[2], &normalBuffer, &meshVertexBuffer,
-                          &lightBuffer, &splatLightBuffer };
+                          &lightBuffer, &splatLightBuffer, &splatModelBuffer };
     for (GLuint* buffer : buffers) glCreateBuffers(1, buffer);
     allocateBuffer(positionBuffer, splats.positions.size() * sizeof(float), splats.positions.data());
     allocateBuffer(covarianceBuffer, splats.covariances.size() * sizeof(float), splats.covariances.data());
@@ -370,6 +371,7 @@ bool initRenderer(const SplatData& splats) {
     allocateBuffer(meshVertexBuffer, meshVertices.size() * sizeof(float), meshVertices.data());
     allocateBuffer(lightBuffer, sizeof(LightBlock));
     allocateBuffer(splatLightBuffer, (size_t)splatCount * sizeof(float));
+    allocateBuffer(splatModelBuffer, sizeof(SplatModelBlock));
     allocateBuffer(recordBuffer, (size_t)splatCount * RECORD_FLOATS * sizeof(float));
     allocateBuffer(offsetBuffer, ((size_t)splatCount + 1) * sizeof(GLuint));
     allocateBuffer(frameInfoBuffer, 2 * sizeof(GLuint));
@@ -389,6 +391,7 @@ bool initRenderer(const SplatData& splats) {
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_MESH_VERTICES, meshVertexBuffer);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BIND_SPLAT_LIGHT, splatLightBuffer);
     glBindBufferBase(GL_UNIFORM_BUFFER, BLOCK_LIGHTS, lightBuffer);
+    glBindBufferBase(GL_UNIFORM_BUFFER, BLOCK_SPLAT_MODELS, splatModelBuffer);
     glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, indirectBuffer);
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, indirectBuffer);
 
@@ -455,13 +458,13 @@ void drawObjects(cy::GLSLProgram& program, bool lightShapes) {
     program.Bind();
     for (int i = 0; i < (int)objects.size(); i++) {
         const SceneObject& object = objects[i];
-        bool isLight = object.type != OBJECT_MESH;
-        if (isLight && !lightShapes) continue;
+        bool unlit = isLight(object);
+        if (object.type == OBJECT_SPLATS || (unlit && !lightShapes)) continue;
         program["model"] = cy::Matrix4f(object.rotation * object.size, object.position);
-        program["unlit"] = (int)isLight;
+        program["unlit"] = (int)unlit;
         program["objectId"] = i + 1;
         for (const Part& part : shapeOf(object).parts) {
-            program["color"] = PALETTE[object.color] * (isLight ? 1.0f : 0.8f) * part.color;
+            program["color"] = PALETTE[object.color] * (unlit ? 1.0f : 0.8f) * part.color;
             program["textured"] = int(part.texture != 0);
             glBindTextureUnit(UNIT_MESH_TEXTURE, part.texture);
             glDrawArrays(GL_TRIANGLES, part.first, part.count);
@@ -493,6 +496,13 @@ void renderMeshes(const Camera& camera, const RenderTarget& target, cy::Vec3f up
 int methodPerPixel(const RenderOptions& options) {
     bool perSplat = !options.useTiles || options.splatsPerSplat || options.splatMethod == SPLATS_REFERENCE;
     return perSplat ? SPLATS_OFF : options.splatMethod;
+}
+
+// Copies the places of the splat models to the shaders, or hides them. Call it every frame before the splats are projected.
+void uploadSplatModels(bool visible = true) {
+    SplatModelBlock block = packSplatModels();
+    if (!visible) for (auto& model : block.models) model[1] = 0;
+    glNamedBufferSubData(splatModelBuffer, 0, sizeof(block), &block);
 }
 
 // Projects the splats of a view and writes their pairs, not yet sorted: one for each tile that a splat touches, or one

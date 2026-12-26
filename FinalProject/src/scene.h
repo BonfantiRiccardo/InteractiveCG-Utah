@@ -6,14 +6,16 @@
 #include <vector>
 #include <cyMatrix.h>
 #include <cyTriMesh.h>
+#include "splat_loader.h"
 
 const float PI = 3.14159265f;
+const int   MAX_SPLAT_MODELS = 8;       // as in shaders/common.glsl
 const int   PALETTE_SIZE = 6;
 const cy::Vec3f PALETTE[PALETTE_SIZE] = { { 1, 1, 1 }, { 1, 0.75f, 0.5f }, { 0.55f, 0.7f, 1 },
                                           { 1, 0.35f, 0.3f }, { 0.4f, 1, 0.45f }, { 1, 0.62f, 0.62f } };
 
-enum ObjectType { OBJECT_MESH, OBJECT_POINT_LIGHT, OBJECT_SPOT_LIGHT, OBJECT_DIRECTIONAL_LIGHT, OBJECT_TYPES };
-const char* OBJECT_NAMES[OBJECT_TYPES] = { "mesh", "point light", "spot light", "directional light" };
+enum ObjectType { OBJECT_MESH, OBJECT_POINT_LIGHT, OBJECT_SPOT_LIGHT, OBJECT_DIRECTIONAL_LIGHT, OBJECT_SPLATS, OBJECT_TYPES };
+const char* OBJECT_NAMES[OBJECT_TYPES] = { "mesh", "point light", "spot light", "directional light", "splat model" };
 
 // Turns from the axes of a file to z up with the front toward -y. Columns: where the x, y and z axes of the file go.
 const cy::Matrix3f Z_UP = cy::Matrix3f::Identity();
@@ -36,13 +38,27 @@ const std::vector<Model> MODELS = {
     { "TIE fighter", "../models/tie-fighter/tie_UV.obj", Y_UP, true, {} },
     { "Millennium Falcon", "../models/millennium_falcon/millennium_falcon.obj", Y_UP, true, {} } };
 
-// A mesh, or a light with the shape that marks it. A light shines along its local -z axis.
+// Splat models that are loaded as objects when the program starts without arguments. The missing ones are left out.
+struct SplatFile { const char* name; const char* file; };
+const std::vector<SplatFile> SPLAT_FILES = { { "flower vase", "../models/splats/flower_vase/scene.ply" },
+                                             { "LEGO bonsai", "../models/splats/bonsai/scene.ply" },
+                                             { "wolf", "../models/splats/wolf/scene.ply" } };
+
+// A splat model that can stand in the scene as an object, once. Its splats follow those of the environment in the buffers.
+struct SplatModel {
+    std::string  name;
+    int          end;               // one past its last splat
+    cy::Matrix4f toShape;           // file to shape space, which has z up, the origin in the middle and a largest side of 2
+    cy::Vec3f    halfSize;          // half of the box around the shape
+};
+
+// A mesh, a splat model, or a light with the shape that marks it. A light shines along its local -z axis.
 struct SceneObject {
     ObjectType   type;
     cy::Vec3f    position;
     cy::Matrix3f rotation;          // columns: the local axes in world space
     float        size;              // half of the largest side of the shape, in world units
-    int          model = 0;         // meshes: index in MODELS
+    int          model = 0;         // meshes: index in MODELS, splat models: index in splatModels
     int          color = 0;         // index in PALETTE: albedo of a mesh, tint of a light
     float        intensity = 1;     // lights: irradiance at the distance reach, relative to the sky of the capture
     float        reach = 1;         // point and spot lights: distance at which the intensity applies
@@ -79,13 +95,24 @@ struct LightBlock {
     float    padding[2];            // the size of the block is a multiple of 16 bytes
 };
 
+// Content of the buffer that places the splat models, in the layout of the uniform block of shaders/common.glsl.
+struct SplatModelBlock {
+    float    toWorld[MAX_SPLAT_MODELS][16];     // splats of a model to world space, column-major
+    unsigned models[MAX_SPLAT_MODELS][4];       // one past the last splat, 1 if the model is in the scene
+    unsigned environment[4];                    // splats of the environment, 1 if it was trained with the Mip filter
+};
+
 std::vector<SceneObject> objects;
+std::vector<SplatModel> splatModels;
+int   environmentSplats = 0;        // splats of the environment, the first ones in the buffers
+bool  environmentMip = false;       // the environment was trained with the Mip filter
 Shape shapes[OBJECT_TYPES];         // the shapes of the lights, by type. The meshes use modelShapes
 std::vector<Shape> modelShapes;     // one per entry of MODELS
 int   selected = -1;                // index in objects, or -1
 float ambient = 1;                  // scale of the light of the capture
 bool  showLightShapes = true;
 unsigned sceneVersion = 0;          // grows whenever an object moves or changes shape, so cached light maps know when to rebuild
+unsigned splatSceneVersion = 0;     // the same without the meshes, for the shadows of the splats on each other
 
 // Appends the triangles of an OBJ file as 8 floats per vertex: the position and the texture u, the normal and the texture v.
 // A model is centered on the bounding box of its faces and turned z up. The spot light shape keeps the origin of its file.
@@ -177,6 +204,49 @@ bool buildShapes(std::vector<float>& vertices) {
     return true;
 }
 
+// Fits the shape of a splat model, whose file has -y up, to its splats. Each splat counts with its opacity times its size, and
+// 0.2% are left out on each side, because captured objects have faint splats around them.
+SplatModel fitSplatModel(const std::string& name, const SplatData& splats, int end) {
+    const cy::Matrix3f turn(cy::Vec3f(1, 0, 0), cy::Vec3f(0, 0, -1), cy::Vec3f(0, 1, 0));      // columns: where x, y and z go
+    cy::Vec3f low(0, 0, 0), high(0, 0, 0);
+    std::vector<std::pair<float, float>> values(splats.count);     // coordinate and weight of each splat
+    for (int axis = 0; axis < 3; axis++) {
+        double total = 0, sum = 0;
+        for (int i = 0; i < splats.count; i++) {
+            const float* covariance = &splats.covariances[6 * i];
+            float weight = splats.positions[4 * i + 3] * (covariance[0] + covariance[3] + covariance[5]);
+            if (!(weight > 0)) weight = 0;      // also for a splat with a broken rotation
+            values[i] = { (turn * cy::Vec3f(&splats.positions[4 * i]))[axis], weight };
+            total += weight;
+        }
+        std::sort(values.begin(), values.end());
+        for (const auto& value : values) {
+            if (sum <= 0.002 * total) low[axis] = value.first;
+            if (sum <= 0.998 * total) high[axis] = value.first;
+            sum += value.second;
+        }
+    }
+    float scale = 2.0f / std::max((high - low).Max(), 1e-6f);
+    return { name, end, cy::Matrix4f(turn * scale, (low + high) * (-0.5f * scale)), (high - low) * (0.5f * scale) };
+}
+
+// Loads a splat model and appends its splats to those loaded before. A model that does not load is left out.
+void addSplatModel(SplatData& splats, const std::string& name, const char* file) {
+    SplatData model;
+    if ((int)splatModels.size() == MAX_SPLAT_MODELS) { std::cerr << "Too many splat models for " << file << std::endl; return; }
+    if (!loadPly(file, model)) return;
+    splats.count += model.count;
+    splats.positions.insert(splats.positions.end(), model.positions.begin(), model.positions.end());
+    splats.covariances.insert(splats.covariances.end(), model.covariances.begin(), model.covariances.end());
+    splats.normals.insert(splats.normals.end(), model.normals.begin(), model.normals.end());
+    splats.sh.insert(splats.sh.end(), model.sh.begin(), model.sh.end());
+    splatModels.push_back(fitSplatModel(name, model, splats.count));
+}
+
+bool isLight(const SceneObject& object) {
+    return object.type == OBJECT_POINT_LIGHT || object.type == OBJECT_SPOT_LIGHT || object.type == OBJECT_DIRECTIONAL_LIGHT;
+}
+
 // The shape of an object: its model for a mesh, the shape of its type for a light.
 const Shape& shapeOf(const SceneObject& object) {
     return object.type == OBJECT_MESH ? modelShapes[object.model] : shapes[object.type];
@@ -188,18 +258,49 @@ bool sameObject(const SceneObject& a, const SceneObject& b) {
            a.size == b.size && a.cone == b.cone;
 }
 
-// Starts a new scene version if any object changed since the last call. Call it once per frame.
+// Replaces the first list of objects by the second. Returns true if they were not the same.
+bool updateObjects(std::vector<SceneObject>& last, const std::vector<SceneObject>& now) {
+    if (last.size() == now.size() && std::equal(now.begin(), now.end(), last.begin(), sameObject)) return false;
+    last = now;
+    return true;
+}
+
+// Starts a new version of the scene, and of the scene without the meshes, if an object changed since the last call. Call it
+// once per frame.
 void trackSceneChanges() {
-    static std::vector<SceneObject> last;
-    if (last.size() == objects.size() && std::equal(objects.begin(), objects.end(), last.begin(), sameObject)) return;
-    last = objects;
-    sceneVersion++;
+    static std::vector<SceneObject> last, lastWithoutMeshes;
+    std::vector<SceneObject> withoutMeshes;
+    for (const SceneObject& object : objects) if (object.type != OBJECT_MESH) withoutMeshes.push_back(object);
+    if (updateObjects(last, objects)) sceneVersion++;
+    if (updateObjects(lastWithoutMeshes, withoutMeshes)) splatSceneVersion++;
 }
 
 // Index of the light among the objects, or -1 if there is none. The scene has at most one light.
 int lightIndex() {
-    for (int i = 0; i < (int)objects.size(); i++) if (objects[i].type != OBJECT_MESH) return i;
+    for (int i = 0; i < (int)objects.size(); i++) if (isLight(objects[i])) return i;
     return -1;
+}
+
+// Index of the object that shows a splat model, or -1 if the model is not in the scene.
+int splatObjectIndex(int model) {
+    for (int i = 0; i < (int)objects.size(); i++) if (objects[i].type == OBJECT_SPLATS && objects[i].model == model) return i;
+    return -1;
+}
+
+// Packs the places of the splat models for the shaders.
+SplatModelBlock packSplatModels() {
+    SplatModelBlock block = {};
+    block.environment[0] = environmentSplats;
+    block.environment[1] = environmentMip;
+    for (int k = 0; k < (int)splatModels.size(); k++) {
+        int i = splatObjectIndex(k);
+        block.models[k][0] = splatModels[k].end;
+        block.models[k][1] = i >= 0;
+        if (i < 0) continue;
+        cy::Matrix4f toWorld = cy::Matrix4f(objects[i].rotation * objects[i].size, objects[i].position) * splatModels[k].toShape;
+        std::copy(toWorld.cell, toWorld.cell + 16, block.toWorld[k]);
+    }
+    return block;
 }
 
 // Packs the light of the scene for the shaders.

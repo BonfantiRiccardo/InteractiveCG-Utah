@@ -18,7 +18,7 @@ const char* VIEW_NAMES[VIEW_COUNT] = { "image", "splats per tile (red = 4000)", 
                                        "splat map: depth where the splats begin to block the light (blue near, red far)",
                                        "splat map: transmittance of all splats" };
 const char* METHOD_NAMES[SPLAT_METHODS] = { "off", "iso-depth map", "deep opacity map", "exact reference", "exact at rest" };
-const float REST_TIME = 0.25f;          // seconds without a change of the light before the exact shadows are computed
+const float REST_TIME = 0.25f;          // seconds without a change before the exact shadows are computed
 const float FOV_Y = 50.0f * 3.14159265f / 180.0f;
 
 // Values that the arrow keys change: left and right choose one, up and down change it while held.
@@ -26,19 +26,21 @@ enum Setting { SETTING_AMBIENT, SETTING_CONE, SETTING_BIAS, SETTING_SPLAT_BIAS, 
 
 const char* HELP_TEXT =
     "W A S D, Q E: move (hold, Shift: faster)   left drag: orbit   right drag, wheel: zoom   R: reset the view\n"
-    "1: model at the mouse   N: next model   2 3 4: point, spot, directional light at the mouse (one light: these change its type)\n"
+    "1: mesh or splat model at the mouse   N: next model   2 3 4: point, spot, directional light at the mouse (one light: these change its type)\n"
     "Ctrl + click: select   Ctrl + left drag: move   Ctrl + right drag: rotate   Ctrl + wheel, Page Up/Down (hold): raise\n"
-    "+ - (hold): size of the selected mesh, otherwise light intensity   C: color   Delete: remove   G: light shape\n"
+    "+ - (hold): size of the selected model, otherwise light intensity   C: color   Delete: remove   G: light shape\n"
     "left and right arrows: choose a setting (ambient, cone, biases, layer spacing)   up and down arrows (hold): change it\n"
     "M: shadows of the meshes on the splats on or off   T: shadows of the splats on the meshes on or off\n"
-    "L: shadows of the splats on each other (off, iso-depth map, deep opacity map, exact reference, exact when the light rests)\n"
+    "L: shadows of the splats on each other (off, iso-depth map, deep opacity map, exact reference, exact at rest)\n"
     "Tab: tile or quad renderer   V, Shift + V: next or previous view   O: peak or center   B: tight or 3 sigma bounds\n"
     "F1: keys   F2: screenshot   P: timings   F5: self-test   F6: reload shaders   F8: resolution   Esc: quit";
 
 cy::Vec3f sceneCenter, sceneUp;         // estimated by the loader
 float     sceneRadius, sceneExtent;
+float     casterExtent;                 // splats farther than this from the center cast no shadows. In a courtyard they show the sky
 cy::Vec3f target, axisA, axisB;         // orbit center, two horizontal axes perpendicular to sceneUp
 float     yaw, pitch, distance;         // orbit angles in radians and distance from the target
+float     startYaw = 0;                 // yaw of the start view
 
 RenderOptions options;                  // renderer switches, set from the keys
 int    fixedHeight = 0;                // 0 renders at the window size, otherwise 720, 1080 or 1440 lines at 16:9
@@ -48,7 +50,7 @@ bool   mouseOnObjects = false;          // Ctrl was held when the button went do
 bool   mouseDragged = false;            // the mouse has moved since the button went down
 cy::Vec3f grabOffset;                   // object position minus the grabbed point, so the object does not jump to the cursor
 int    setting = SETTING_AMBIENT;       // the setting that the up and down arrows change
-int    newModel = 0;                    // index in MODELS of the meshes that key 1 adds
+int    newModel = 0;                    // what key 1 adds: an index in MODELS, or after those an index in splatModels
 bool   showHelp = false;
 GLuint framePairs[2];                   // pairs sorted and pairs requested in the previous frame
 double frameMs = 0;                     // smoothed time between frames
@@ -58,7 +60,7 @@ bool   screenshotRequested = false;
 // Puts the camera above the scene center, looking down at 30 degrees.
 void resetCamera() {
     target = sceneCenter;
-    yaw = 0;
+    yaw = startYaw;
     pitch = 30.0f * 3.14159265f / 180.0f;
     distance = 0.5f * sceneRadius;
 }
@@ -66,6 +68,25 @@ void resetCamera() {
 // Direction from the orbit target to the camera.
 cy::Vec3f orbitDirection() {
     return (axisA * std::cos(yaw) + axisB * std::sin(yaw)) * std::cos(pitch) + sceneUp * std::sin(pitch);
+}
+
+// Turns the start view of an enclosed scene to the side with the least splats between the camera and the target, so that the
+// camera does not start inside a wall.
+void findStartView(const SplatData& splats) {
+    const int DIRECTIONS = 16;
+    float least = 1e30f, best = 0;
+    for (int k = 0; k < DIRECTIONS; k++) {
+        yaw = 2 * PI * k / DIRECTIONS;
+        cy::Vec3f direction = orbitDirection();
+        float blocked = 0;
+        for (int i = 0; i < environmentSplats; i++) {
+            cy::Vec3f p = cy::Vec3f(&splats.positions[4 * i]) - target;
+            float along = std::clamp(p % direction, 0.0f, distance);
+            if ((p - direction * along).LengthSquared() < 0.01f * distance * distance) blocked += splats.positions[4 * i + 3];
+        }
+        if (blocked < least) { least = blocked; best = yaw; }
+    }
+    startYaw = yaw = best;
 }
 
 // Camera of the current frame.
@@ -130,9 +151,21 @@ bool horizontalHit(int x, int y, cy::Vec3f through, cy::Vec3f& hit) {
     return true;
 }
 
-// Adds an object where the mouse points and selects it. A mesh stands on the visible surface and a light floats above it.
+// Index of the object whose splat model has a world point in its box, or -1. The bottom of the box is left out, because the
+// surface that the model stands on is there.
+int splatObjectAt(cy::Vec3f point) {
+    for (int i = 0; i < (int)objects.size(); i++) {
+        const SceneObject& object = objects[i];
+        if (object.type != OBJECT_SPLATS) continue;
+        cy::Vec3f p = object.rotation.GetTranspose() * (point - object.position) / object.size, half = splatModels[object.model].halfSize;
+        if (std::abs(p.x) <= half.x && std::abs(p.y) <= half.y && p.z <= half.z && p.z >= -0.95f * half.z) return i;
+    }
+    return -1;
+}
+
+// Adds an object where the mouse points and selects it. A model stands on the visible surface and a light floats above it.
 // Where there is no surface under the mouse, the object goes at the distance of the orbit center.
-// The scene has one light, so with a light already there a light key only changes its type and selects it.
+// The scene has one light and each splat model once. Adding a light again changes its type, adding a splat model moves it.
 void addObject(ObjectType type, int x, int y) {
     int light = lightIndex();
     if (type != OBJECT_MESH && light >= 0) {
@@ -140,11 +173,22 @@ void addObject(ObjectType type, int x, int y) {
         selected = light;
         return;
     }
+    int splatModel = newModel - (int)MODELS.size();
+    if (type == OBJECT_MESH && splatModel >= 0) type = OBJECT_SPLATS;
+
     Camera camera = currentCamera();
     cy::Vec2f p = windowToRender(x, y);
     if (!insideImage(p)) p = cy::Vec2f(0.5f * screen.width, 0.5f * screen.height);
     float depth = tilesActive() ? readPixel(screen.surfaceImage, int(p.x), int(p.y)).x : 0;
     cy::Vec3f point = camera.position + cameraRay(camera, p) * (depth > 0 ? depth : distance);
+
+    int existing = type == OBJECT_SPLATS ? splatObjectIndex(splatModel) : -1;
+    if (existing >= 0) {
+        if (splatObjectAt(point) != existing)       // the mouse is not on the model itself
+            objects[existing].position = point + sceneUp * (splatModels[splatModel].halfSize.z * objects[existing].size);
+        selected = existing;
+        return;
+    }
 
     SceneObject object;
     cy::Vec3f right = cy::Matrix3f(camera.view).GetRow(0);     // right axis of the camera, which is horizontal
@@ -155,6 +199,10 @@ void addObject(ObjectType type, int x, int y) {
         object.model = newModel;
         object.color = defaultColor(newModel);
         object.position = point + sceneUp * (shapeOf(object).base * object.size);
+    } else if (type == OBJECT_SPLATS) {
+        object.size = 0.06f * distance;
+        object.model = splatModel;
+        object.position = point + sceneUp * (splatModels[splatModel].halfSize.z * object.size);
     } else {
         ambient = 0.3f;                                         // dim the capture so that the new light shows
         object.size = 0.03f * distance;
@@ -167,16 +215,20 @@ void addObject(ObjectType type, int x, int y) {
     selected = (int)objects.size() - 1;
 }
 
-// Switches to the next model that was loaded: the selected mesh, or with no mesh selected, the meshes that key 1 adds.
+// Switches to the next model that was loaded: the selected mesh to another mesh, or with no mesh selected, what key 1 adds.
 // A selected mesh keeps its size and, when upright, the height of its lowest point. It gets the default color of the model.
 void nextModel() {
-    bool mesh = selected >= 0 && objects[selected].type == OBJECT_MESH;
-    int& model = mesh ? objects[selected].model : newModel;
+    int meshes = (int)MODELS.size();
+    if (selected < 0 || objects[selected].type != OBJECT_MESH) {
+        do newModel = (newModel + 1) % (meshes + (int)splatModels.size()); while (newModel < meshes && modelShapes[newModel].count == 0);
+        return;
+    }
+    SceneObject& object = objects[selected];
+    int& model = object.model;
     int oldModel = model;
     float oldBase = modelShapes[model].base;
-    do model = (model + 1) % (int)MODELS.size(); while (modelShapes[model].count == 0);
-    if (!mesh || model == oldModel) return;
-    SceneObject& object = objects[selected];
+    do model = (model + 1) % meshes; while (modelShapes[model].count == 0);
+    if (model == oldModel) return;
     object.position += sceneUp * ((modelShapes[model].base - oldBase) * object.size);
     object.color = defaultColor(model);
 }
@@ -187,9 +239,17 @@ void removeSelected() {
 }
 
 // Ctrl + click selects the object under the mouse. Clicking the selected object or empty space deselects.
+// A splat model is found from the visible surface, which only the tile renderer gives.
 void pickObject(int x, int y) {
     cy::Vec2f p = windowToRender(x, y);
-    int hit = insideImage(p) ? int(readPixel(screen.meshInfoImage, int(p.x), int(p.y)).y) - 1 : -1;
+    int hit = -1;
+    if (insideImage(p)) {
+        cy::Vec4f mesh = readPixel(screen.meshInfoImage, int(p.x), int(p.y));
+        float depth = tilesActive() ? readPixel(screen.surfaceImage, int(p.x), int(p.y)).x : 0;
+        Camera camera = currentCamera();
+        if (depth > 0 && depth < mesh.x) hit = splatObjectAt(camera.position + cameraRay(camera, p) * depth);
+        if (hit < 0) hit = int(mesh.y) - 1;
+    }
     selected = hit == selected || hit >= (int)objects.size() ? -1 : hit;
 }
 
@@ -232,7 +292,7 @@ void updateHeldKeys(float dt) {
     int chosen = selected >= 0 ? selected : lightIndex();
     if (grow != 0 && chosen >= 0) {
         SceneObject& object = objects[chosen];
-        (object.type == OBJECT_MESH ? object.size : object.intensity) *= std::exp2(grow * dt);
+        (isLight(object) ? object.intensity : object.size) *= std::exp2(grow * dt);
     }
     int raise = int(keyDown(VK_PRIOR)) - int(keyDown(VK_NEXT));
     if (raise != 0 && selected >= 0) objects[selected].position += sceneUp * (0.2f * distance * raise * dt);
@@ -277,14 +337,41 @@ void saveScreenshot() {
     std::printf("saved %s\n", filename);
 }
 
+std::string modelName(const SceneObject& object) {
+    return object.type == OBJECT_SPLATS ? splatModels[object.model].name : MODELS[object.model].name;
+}
+
+// Draws the edges of the box around the selected splat model over the window. The selected meshes have an outline instead.
+void drawSelectionBox(const Camera& camera) {
+    if (selected < 0 || objects[selected].type != OBJECT_SPLATS) return;
+    const SceneObject& object = objects[selected];
+    cy::Vec3f half = splatModels[object.model].halfSize;
+    cy::Matrix4f toClip = camera.projection * camera.view * cy::Matrix4f(object.rotation * object.size, object.position);
+    float scale = std::min((float)windowWidth / screen.width, (float)windowHeight / screen.height);
+    int width = int(screen.width * scale), height = int(screen.height * scale);
+    glViewport((windowWidth - width) / 2, (windowHeight - height) / 2, width, height);
+    glUseProgram(0);
+    glColor3f(1.0f, 0.85f, 0.1f);
+    glBegin(GL_LINES);
+    for (int a = 0; a < 8; a++)
+        for (int axis = 0; axis < 3; axis++)
+            if (!(a & (1 << axis)))
+                for (int corner : { a, a | (1 << axis) }) {
+                    cy::Vec4f p = toClip * cy::Vec4f(corner & 1 ? half.x : -half.x, corner & 2 ? half.y : -half.y, corner & 4 ? half.z : -half.z, 1);
+                    glVertex4f(p.x, p.y, p.z, p.w);
+                }
+    glEnd();
+    glViewport(0, 0, windowWidth, windowHeight);
+}
+
 // Draws the state, the timings and the settings in the top left corner of the window, and every key after F1.
 void drawText() {
     int light = lightIndex();
     char selection[96] = "nothing", settings[SETTING_COUNT][32], text[2048];
     if (selected >= 0) {
         const SceneObject& object = objects[selected];
-        if (object.type == OBJECT_MESH) std::snprintf(selection, sizeof(selection), "%s, size %.2f", MODELS[object.model].name, object.size);
-        else std::snprintf(selection, sizeof(selection), "%s, intensity %.2f", OBJECT_NAMES[object.type], object.intensity);
+        if (isLight(object)) std::snprintf(selection, sizeof(selection), "%s, intensity %.2f", OBJECT_NAMES[object.type], object.intensity);
+        else std::snprintf(selection, sizeof(selection), "%s, size %.2f", modelName(object).c_str(), object.size);
     }
     std::snprintf(settings[SETTING_AMBIENT], 32, "ambient %.2f", ambient);
     if (light >= 0) std::snprintf(settings[SETTING_CONE], 32, "spot cone %.0f", objects[light].cone);
@@ -292,6 +379,8 @@ void drawText() {
     std::snprintf(settings[SETTING_BIAS], 32, "shadow bias %.1f", options.shadowBias);
     std::snprintf(settings[SETTING_SPLAT_BIAS], 32, "splat bias %.2f", options.splatBias);
     std::snprintf(settings[SETTING_LAYERS], 32, "layer spacing %.2f", options.layerSpacing);
+    int meshes = (int)MODELS.size();
+    std::string adds = newModel < meshes ? MODELS[newModel].name : splatModels[newModel - meshes].name + " (splats)";
     std::string settingLine;        // the chosen setting in brackets
     for (int i = 0; i < SETTING_COUNT; i++)
         settingLine += i == setting ? "[" + std::string(settings[i]) + "]   " : " " + std::string(settings[i]) + "    ";
@@ -313,7 +402,7 @@ void drawText() {
                   VIEW_NAMES[options.debugView], options.peakDepth ? "peak" : "center", meshShadowMode(),
                   options.splatShadows ? "on" : "off", METHOD_NAMES[options.splatMethod], splatCount, framePairs[0],
                   framePairs[1] > framePairs[0] ? " (more do not fit in memory)" : "", frameMs, 1000.0 / frameMs, timings.c_str(),
-                  (int)objects.size(), selection, MODELS[newModel].name, settingLine.c_str(), showHelp ? HELP_TEXT : "F1: keys");
+                  (int)objects.size(), selection, adds.c_str(), settingLine.c_str(), showHelp ? HELP_TEXT : "F1: keys");
     glUseProgram(0);
     for (int shadow = 1; shadow >= 0; shadow--) {      // black text one pixel off, then white text on top
         glColor3f(1.0f - shadow, 1.0f - shadow, 1.0f - shadow);
@@ -322,16 +411,15 @@ void drawText() {
     }
 }
 
-// True when the light and the splat bias have not changed for REST_TIME. The time does not count while the mouse holds the
-// light. Call it every frame with a splat map, with the time of the frame in seconds.
-bool lightRests(float dt) {
-    static SceneObject last = {};
+// True when the light, the splat models and the splat bias have not changed for REST_TIME. The time does not count while the
+// mouse holds one of them. Call it every frame with a splat map, with the time of the frame in seconds.
+bool sceneRests(float dt) {
+    static unsigned lastVersion = ~0u;
     static float lastBias = 0, rest = 0;
-    const SceneObject& light = objects[lightIndex()];
-    bool held = mouseOnObjects && mouseButton >= 0 && selected == lightIndex();
-    if (!sameObject(last, light) || lastBias != options.splatBias) rest = 0;
+    bool held = mouseOnObjects && mouseButton >= 0 && selected >= 0 && objects[selected].type != OBJECT_MESH;
+    if (lastVersion != splatSceneVersion || lastBias != options.splatBias) rest = 0;
     else if (!held) rest += dt;
-    last = light;
+    lastVersion = splatSceneVersion;
     lastBias = options.splatBias;
     return rest >= REST_TIME;
 }
@@ -351,18 +439,19 @@ void myDisplay() {
     if (frameIndex > 0) fitSortBuffers(framePairs);
 
     trackSceneChanges();
-    updateLightMaps(lightMaps, options, sceneCenter, sceneExtent);
-    if (options.debugView == VIEW_TRANSMITTANCE_ERROR && lightMaps.valid) updateReferenceMaps(options, sceneCenter, sceneExtent);
+    uploadSplatModels();
+    updateLightMaps(lightMaps, options, sceneCenter, casterExtent);
+    if (options.debugView == VIEW_TRANSMITTANCE_ERROR && lightMaps.valid) updateReferenceMaps(options, sceneCenter, casterExtent);
     int light = lightIndex();
     bool splatMapUsed = options.splatMethod != SPLATS_OFF && light >= 0 && objects[light].type != OBJECT_POINT_LIGHT;
     Camera camera = currentCamera();
     RenderOptions shown = options;         // options of this frame: the active renderer and splat map, the selection, the depth scales
-    bool resting = splatMapUsed && lightRests(dt);
+    bool resting = splatMapUsed && sceneRests(dt);
     if (options.splatMethod == SPLATS_AT_REST) {
         shown.splatMethod = resting ? SPLATS_REFERENCE : SPLATS_OPACITY;
         shown.splatsPerSplat = true;
     }
-    if (splatMapUsed) updateSplatMap(shown, sceneCenter, sceneRadius, sceneExtent);
+    if (splatMapUsed) updateSplatMap(shown, sceneCenter, sceneRadius, casterExtent);
     shown.useTiles = tilesActive();
     shown.meshShadows = options.meshShadows && lightMaps.valid;
     if (splatMapUsed) shown.splatDepthRange = splatMap.depthRange;
@@ -383,6 +472,7 @@ void myDisplay() {
     present(shown, windowWidth, windowHeight);
     if (screenshotRequested) saveScreenshot();
     screenshotRequested = false;
+    drawSelectionBox(camera);
     drawText();
     glutSwapBuffers();
     frameIndex++;
@@ -402,7 +492,7 @@ void myReshape(int width, int height) {
 // With Ctrl held, letters arrive as control codes (Ctrl + H as Backspace), so these are ignored.
 void myKeyboard(unsigned char key, int x, int y) {
     if (key < 32 && (glutGetModifiers() & GLUT_ACTIVE_CTRL)) return;
-    int chosen = selected >= 0 ? selected : lightIndex();
+    int chosen = selected >= 0 && objects[selected].type != OBJECT_SPLATS ? selected : lightIndex();   // what C colors
     switch (std::tolower(key)) {
         case 27: glutLeaveMainLoop(); break;
         case 'r': resetCamera(); break;
@@ -429,7 +519,7 @@ void mySpecialKeys(int key, int x, int y) {
         case GLUT_KEY_F2: screenshotRequested = true; break;
         case GLUT_KEY_F5: selfTest(); break;
         case GLUT_KEY_F6: std::printf(buildPrograms() ? "shaders reloaded\n" : "shader errors\n");
-                          lightMaps.version = referenceMaps.version = ~0u; splatMap.built = false; break;
+                          lightMaps.version = referenceMaps.version = ~0u; splatMap.version = ~0u; break;
         case GLUT_KEY_F8: fixedHeight = fixedHeight == 0 ? 720 : fixedHeight == 720 ? 1080 : fixedHeight == 1080 ? 1440 : 0;
                           applyResolution(); break;
         case GLUT_KEY_LEFT: setting = (setting + SETTING_COUNT - 1) % SETTING_COUNT; break;
@@ -491,19 +581,38 @@ void GLAPIENTRY myDebugMessage(GLenum source, GLenum type, GLuint id, GLenum sev
     if (type == GL_DEBUG_TYPE_ERROR) std::cerr << "OpenGL error: " << message << std::endl;
 }
 
+// Name of a splat model: its file name, or its folder when the file is called scene.ply, as in the downloads of superspl.at.
+// std::filesystem would throw on a path with accents.
+std::string splatModelName(std::string file) {
+    file = file.substr(0, file.rfind(".ply"));
+    size_t slash = file.find_last_of("/\\");
+    if (slash != std::string::npos && file.substr(slash) == file.substr(slash, 1) + "scene") {
+        file = file.substr(0, slash);
+        slash = file.find_last_of("/\\");
+    }
+    return slash == std::string::npos ? file : file.substr(slash + 1);
+}
+
 int main(int argc, char** argv) {
-    // Load the model either from command line or default path and initialize camera.
+    // Load the environment and the splat models, from the command line or the default paths, and initialize the camera.
     const char* modelFile = argc > 1 ? argv[1] : "../models/garden.ply";
     std::printf("Loading %s\n", modelFile);
     SplatData splats;
     if (!loadPly(modelFile, splats)) return 1;
+    estimateFrame(splats);
+    environmentSplats = splats.count;
+    environmentMip = splats.mip;
+    if (argc < 2) for (const SplatFile& model : SPLAT_FILES) addSplatModel(splats, model.name, model.file);
+    for (int i = 2; i < argc; i++) addSplatModel(splats, splatModelName(argv[i]), argv[i]);
     sceneCenter = splats.center;
     sceneUp = splats.up;
     sceneRadius = splats.radius;
     sceneExtent = splats.extent;
+    casterExtent = splats.flat ? sceneExtent : std::min(sceneExtent, 2 * sceneRadius);
     axisA = (sceneUp ^ (std::abs(sceneUp.x) < 0.9f ? cy::Vec3f(1, 0, 0) : cy::Vec3f(0, 1, 0))).GetNormalized();
     axisB = sceneUp ^ axisA;
     resetCamera();
+    if (!splats.flat) findStartView(splats);
 
     // Initialize OpenGL, create the window and the renderer, and enter the main loop.
     glutInit(&argc, argv);
@@ -521,6 +630,7 @@ int main(int argc, char** argv) {
 
     if (!initRenderer(splats)) return 1;
     initLightMaps();
+    options.splatMethod = SPLATS_AT_REST;
     splats = SplatData();                                   // the model now lives on the GPU
     applyResolution();
     std::printf("%d splats, %.0f MB of buffers\n", splatCount, gpuBytes / 1048576.0);

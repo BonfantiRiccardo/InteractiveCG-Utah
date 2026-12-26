@@ -4,7 +4,7 @@ Renders a 3D Gaussian Splatting model (a `.ply` file written by the official 3DG
 - the **tile renderer**, written in compute shaders, which follows the 3DGS rasterizer;
 - the **quad renderer**, which rasterizes one blended quad per splat and serves as a reference.
 
-Step 2 adds meshes (teapots) and a light, which can be a point, spot or directional light. The meshes are composited with the splats in every pixel, and the light relights both the splats and the meshes. Step 3 adds shadows. So far, under a spot or directional light, the meshes shadow themselves, each other and the splats, and the splats shadow the meshes. Step 4, in progress, lets the splats shadow each other (L key). A mesh can be the teapot or one of five textured Star Wars models.
+Step 2 adds meshes (teapots) and a light, which can be a point, spot or directional light. The meshes are composited with the splats in every pixel, and the light relights both the splats and the meshes. Step 3 adds shadows. So far, under a spot or directional light, the meshes shadow themselves, each other and the splats, and the splats shadow the meshes. Step 4 lets the splats shadow each other (L key). Captured objects can also stand in the scene as splat models, which move like the meshes. A mesh can be the teapot or one of five textured Star Wars models.
 
 ## Pictures
 
@@ -39,9 +39,9 @@ The same scene seen from closer, and three of its debug views. The shadow mask a
 From the `src` folder, with the same libraries as the other projects:
 ```
 g++ -std=c++17 -O2 -isystem ../../cyCodeBase -isystem ../../lodepng main.cpp -o main.exe -L../../lodepng -llodepng -lfreeglut -lglew32 -lopengl32 -lglu32
-main.exe [model.ply]
+main.exe [environment.ply [object.ply ...]]
 ```
-Without an argument the program loads `models/garden.ply`. `main.cpp` includes the other headers, so it is the only file to compile. The repository holds only the teapot and the shape of the spot light. The other models go in `models/` (sources under [Models](#models)), and a model that does not load is left out.
+The first `.ply` is the environment, which stays in place. The others are splat models, up to 8, which key 1 places like the meshes. Without arguments the program loads `models/garden.ply` and the three splat models of `SPLAT_FILES` in `scene.h`: a flower vase, a LEGO bonsai and a wolf. The files must be uncompressed 3DGS `.ply` files. The editor of superspl.at writes them with "Compress PLY" off and "Classic 3DGS Layout" on. `main.cpp` includes the other headers, so it is the only file to compile. The repository holds only the teapot and the shape of the spot light. The other models go in `models/` (sources under [Models](#models)), and a model that does not load is left out.
 
 ## Controls
 
@@ -55,15 +55,15 @@ The mouse moves the camera, and with Ctrl it acts on the objects. F1 lists every
 
 | Input | Objects |
 |---|---|
-| 1 | Add a mesh where the mouse points. It stands on the surface under the mouse and gets selected. The text shows its model |
-| N | Next model: of the selected mesh, or, with no mesh selected, of the meshes that 1 adds. A selected mesh keeps its size and, when upright, the height of its lowest point, and gets the default color of the model |
+| 1 | Add a mesh or a splat model where the mouse points. It stands on the surface under the mouse and gets selected. The text shows which one. Each splat model can be in the scene once, so adding it again moves it |
+| N | Next model: of the selected mesh, or, with no mesh selected, of what 1 adds, first the meshes and then the splat models. A selected mesh keeps its size and, when upright, the height of its lowest point, and gets the default color of the model |
 | 2, 3, 4 | Add a point, spot or directional light where the mouse points. The scene has one light, so with a light already there these keys change its type and keep its place and direction |
-| Ctrl + click | Select the object under the mouse. On the selected object, or on no object, deselect |
+| Ctrl + click | Select the object under the mouse. On the selected object, or on no object, deselect. A selected splat model shows its box. Clicking on splat models needs the tile renderer |
 | Ctrl + left drag | Move the selected object horizontally |
 | Ctrl + right drag | Rotate it around the up axis (horizontal motion) and around the camera's right axis (vertical motion). This aims a spot or directional light |
 | Ctrl + wheel, Page Up and Page Down (held) | Raise or lower it |
-| + and - (held) | Make the selected mesh larger or smaller, or, with no mesh selected, the light brighter or dimmer |
-| C | Next color of the selected mesh, or of the light. A model with its own materials starts white, and the color tints it |
+| + and - (held) | Make the selected mesh or splat model larger or smaller, or, with none selected, the light brighter or dimmer |
+| C | Next color of the selected mesh, or otherwise of the light. A model with its own materials starts white, and the color tints it |
 | Delete, Backspace | Remove the selected object |
 | G | Hide or show the shape of the light |
 
@@ -73,7 +73,7 @@ The mouse moves the camera, and with Ctrl it acts on the objects. F1 lists every
 | Up and down arrows (held) | Change the chosen setting. When the arrows are let go, it is rounded to the value shown |
 | M | Shadows of the meshes on the splats, on (the default) or off. The tile renderer shadows each splat in each pixel (R2), the quad renderer each splat as a whole (R0) |
 | T | Shadows of the splats on the meshes, on (the default) or off |
-| L | Shadows of the splats on each other: off (the default), iso-depth map, deep opacity map, exact reference, or exact when the light rests |
+| L | Shadows of the splats on each other: exact at rest (the default), off, iso-depth map, deep opacity map or exact reference |
 | O | Compare the splats with the meshes at their peak along each ray, or at their center |
 | V, Shift + V | Next or previous view: image, splats per tile, difference between the two renderers, normals, flatness, light without the captured colors, surface depth, shadow mask, and three views of the light maps: the depth of the meshes, the transmittance of the splats, and its difference from an 8192x8192 translucent map. The last two views show the splat map of L: the depth where the splats begin to block the light, and the transmittance of all splats. The views of the splats per tile and of the surface depth always use the tile renderer |
 | Tab | Switch between the tile and the quad renderer |
@@ -96,8 +96,8 @@ New objects use the surface depth of the tile renderer. With the quad renderer, 
 | File in `src` | Content |
 |---|---|
 | `main.cpp` | Window, camera, mouse and keys, text |
-| `splat_loader.h` | Reads the `.ply`, converts the splats to the GPU layout, estimates the scene center and up direction |
-| `scene.h` | Objects (meshes and the light), the list of models and the loading of their OBJ files, the shapes of the lights, the light data for the shaders |
+| `splat_loader.h` | Reads the `.ply`, converts the splats to the GPU layout, estimates the scene center and up direction and whether the scene is flat |
+| `scene.h` | Objects (meshes, splat models and the light), the places of the splat models, the list of models and the loading of their OBJ files, the shapes of the lights, the light data for the shaders |
 | `renderer.h` | GPU buffers, textures of the models, shader programs, cameras and render targets, the passes of a frame, the self-test |
 | `stb_image.h` | Image loader by Sean Barrett, for the textures of the models. Only its JPEG and PNG decoders are compiled |
 | `shadows.h` | The light maps: the camera of the light, the depth pass of the meshes, the transmittance pass of the splats, the upload of the light and the matrix of the maps, the 8192x8192 reference of the error view, and the splat map |
@@ -113,9 +113,9 @@ A *pair* is a (key, value) entry of the sort: the value is a splat index, the ke
 |---|---|---|
 | light depth | `mesh.vert`, `depth.frag` | Depth of the meshes seen from a spot or directional light, only in a frame where an object or a shadow setting has changed |
 | light splats | the passes up to duplicate, then `translucent.vert` and `translucent.frag` | Projects the splats from the light with the Mip filter, one pair per visible splat, and draws them as quads in front of the meshes into the transmittance map, only in the frames where the light depth pass runs |
-| splat map | the passes up to render, with `tile_render.comp`, or the passes up to duplicate, then `translucent.vert` and `opacity.frag` | With L on, renders the splats of the scene from the light into the iso-depth map or the deep opacity map, only in the frames where the light, the method or a setting of the method has changed. For the exact reference, `reference.comp` follows the passes up to ranges |
+| splat map | the passes up to render, with `tile_render.comp`, or the passes up to duplicate, then `translucent.vert` and `opacity.frag` | With L on, renders the splats of the scene from the light into the iso-depth map or the deep opacity map, only in the frames where the light, a splat model, the method or a setting of the method has changed. For the exact reference, `reference.comp` follows the passes up to ranges |
 | meshes | `mesh.vert`, `mesh.frag` | Draws the objects into three images: shaded color, view depth and object id |
-| preprocess | `preprocess.comp` | Projects each splat (mean, conic, bounding box, color from SH), relights it with the shadows that have one value per splat (R0, the quad renderer, the exact reference and exact at rest), or keeps the light's share of its color apart (R2, tile renderer), and counts its pairs |
+| preprocess | `preprocess.comp` | Moves the splats of the splat models to their places, projects each splat (mean, conic, bounding box, color from SH), relights it with the shadows that have one value per splat (R0, the quad renderer, the exact reference and exact at rest), or keeps the light's share of its color apart (R2, tile renderer), and counts its pairs |
 | scan | `scan_reduce.comp`, `scan_down.comp`, `setup.comp` | Prefix sum of the counts: where the pairs of each splat go, and their total; the total sets the size of the later passes |
 | duplicate | `duplicate.comp` | Writes the pairs |
 | sort | `sort_histogram.comp`, `sort_scatter.comp` | Radix sort of the pairs by key: 4 passes of 8 bits |
@@ -130,6 +130,12 @@ With M and L off, the two renderers give the same image with tight bounds, up to
 ## Meshes and lights
 
 **Models.** `MODELS` in `scene.h` lists the OBJ files that a mesh can use. Each entry gives a turn from the axes of the file to z up with the front toward the camera, whether to use the materials of the file, and the materials to leave out. Most files have y up; Grogu lies on its side, with its head toward -x. BB-8 leaves out the floor, shadow and smoke decals of the scene it was made for. cyTriMesh groups the faces by material, and each kept material becomes one part of the shape, drawn with its diffuse color (`Kd`) and texture (`map_Kd`) times the palette color of the mesh. The other maps of the files (normal, metalness, emission) are not used. A shape is centered on the bounding box of its kept faces and scaled so that its largest side is 2, and a new mesh stands with its lowest point on the surface. The textures are loaded with stb_image as sRGB, with mipmaps and 8x anisotropic filtering. A texture larger than 4096 texels on a side is halved until it fits: Grogu's is 8192x8192. All models load at startup, which takes about 2 s for the OBJ files and 0.9 s for the images. They add 43 MB to the vertex buffer and 213 MB of textures.
+
+**Splat models.** The splats of the splat models follow those of the environment in the same buffers, so all shadows, the sort and both renderers treat them alike. `preprocess.comp` moves each model with one matrix: the mean, the covariance and the normal go to world space, and the view direction goes to the space of the model, so that the spherical harmonics turn with it. A model trained with the Mip filter looks the same as an object and as the environment, within 4 of 255 levels, also when the object and the camera turn together. The files have -y up. `fitSplatModel` finds the box of a model from its splats, weighted by opacity and size, without the outer 0.2% on each side. A new model stands with the bottom of its box on the surface, and a click selects the model whose box holds the visible surface under the mouse.
+
+A model is usually seen much smaller than it was captured. The 0.3 pixel dilation of 3DGS then makes its fine bright splats too wide and the model too pale, so the splat models always use the Mip filter (below). Files that were trained with this filter, which superspl.at marks with `SplatRenderMode: mip`, use it as the environment too.
+
+**Enclosed scenes.** The up direction is estimated as the direction in which the scene spreads least, which works for open scenes such as the garden. In a courtyard the walls spread the splats upward. When the variance along the estimated direction is more than a quarter of the variance across it (0.08 in the garden, 0.59 in the courtyard), the program uses -y as up, and it turns the start view to the side with the fewest splats in front of the camera (`findStartView`).
 
 **Compositing.** The mesh pass stores the view depth of the meshes in every pixel. A splat is blended in a pixel only if it is in front of the mesh there. Its depth is either that of its center or, by default, the depth at which it peaks along the ray of the pixel. With the EWA approximation that depth changes linearly across the splat: `depth + slope . (pixel - mean)`, where the slope comes from the covariance between the pixel position and the depth. The peak counts as at most 5% of the depth away from the center (`PEAK_RANGE`). This changes fewer than 0.1% of the visible splats, and it lets a pixel stop behind a mesh as soon as a splat's center lies 5% beyond it, because the list is sorted by depth. The tile renderer also writes the surface depth, the depth where the transmittance falls below 0.5 (`ISO_T`), which places new objects.
 
@@ -174,12 +180,12 @@ In tests with a teapot behind the vase and its dried flowers, the texels without
 
 - **Iso-depth map:** treats the capture as a surface. The tile renderer keeps the depth where the transmittance falls below 0.5 (`ISO_T`), and a splat behind that depth is in shadow. The depths are linear view depths, compared in the shader at the 4 nearest texels and filtered (`textureGather`).
 - **Deep opacity map:** treats the capture as a volume, with the method that Yuksel and Keyser developed for hair. The splats are drawn as quads in two passes, without a sort. The first pass finds the depth where the splats begin in each texel. The second adds the optical depth `-ln(1 - alpha)` of each splat to its layer and to all layers behind it. There are 8 layers in two RGBA16F images. Layer k is k times as large as the first one, whose size is the layer spacing, so with the default they cover 1.8 units. The transmittance at a splat is `exp(-sum)`, with the sum interpolated inside the layer, computed in the 4 nearest texels and then filtered. A splat behind the last layer uses the value of the last layer, as in the paper.
-- **Exact reference:** for the comparison of the two maps. The splats are sorted into the tiles of a 4096x4096 view from the light. `reference.comp` then walks the list of one tile for each splat and multiplies `1 - alpha` of all splats in front of its mean, without the splat itself. The result is one value per splat, which scales the light on the splat in both renderers. It uses the splat bias, as the maps do. The splats are computed in 90 steps, because Windows resets the GPU when one piece of work takes longer than two seconds. For 500 random splats and two lights, the values agree with products over all splats on the CPU within 0.0001.
-- **Exact at rest:** the deep opacity map while the light moves, and the exact reference once the light and the splat bias have not changed for 0.25 s (`lightRests` in `main.cpp`). The time does not count while the mouse holds the light. While the light moves, the tile renderer looks the map up once per splat (R0), so the lookups cost little and only the rebuild of the map remains. When the light stops, the program pauses for the computation of the reference.
+- **Exact reference:** for the comparison of the two maps. The splats are sorted into the tiles of a 4096x4096 view from the light. `reference.comp` then walks the list of one tile for each splat and multiplies `1 - alpha` of all splats in front of its mean, without the splat itself. The result is one value per splat, which scales the light on the splat in both renderers. It uses the splat bias, as the maps do. The splats are computed in steps of 65536, because Windows resets the GPU when one piece of work takes longer than two seconds. For 500 random splats and two lights, the values agree with products over all splats on the CPU within 0.0001. A splat model packs up to a million splats into a small space, which would fill a few tiles of the view with very long lists: with the three models, the reference took 7 to 9 s with a directional light. So the view of the scene leaves the models out, and each model gets a closer 4096x4096 view of its own. That view computes the splats of the model, with a bias scaled by its size (the maps do not scale it), and again those of the environment that it contains, which are all that the model can shadow. This takes 1.2 s. Against products along rays in world space, the values are within 0.008 on average, for splats of the models and of the ground behind them.
+- **Exact at rest (the default):** the deep opacity map while the light or a splat model moves, and the exact reference once they and the splat bias have not changed for 0.25 s (`sceneRests` in `main.cpp`). The time does not count while the mouse holds one of them. While something moves, the tile renderer looks the map up once per splat (R0), so the lookups cost little and only the rebuild of the map remains. When it stops, the program pauses for the computation of the reference.
 
 In the paper, the layers start at the first strand of hair. A capture also contains faint splats that float above the surfaces. If those start the layers, the surfaces lie behind the last layer and turn dark: with a sun at 45 degrees, only 2% of the light reached the grass on the far side of the table, against 40% with the iso-depth map. The layers therefore start at the first splat with an alpha of at least 0.1 in that texel, which gives 36%. With a limit of 0.5, light leaks through the table top. Against the exact reference, limits from 0.02 to 0.3 and spacings from 0.025 to 0.2 units were compared under three lights. The limit of 0.1 with a spacing of 0.05 has the smallest mean error, or one within 0.002 of it, for all three. Texels without such a splat have no layers, and the splats there stay lit. With the lights tested, at most 0.2% of the visible pixels lie on such a texel where the fainter splats block more than 10% of the light.
 
-A spot light sees its cone, widened by one degree. A directional light sees the middle of the scene, a square around the 80% of the splats nearest to the center, with a depth range that covers the whole scene. The splats outside the map stay lit. The splats do not move, so the map is rebuilt only when the light moves or turns, or when its type, its cone, the method, the layer spacing (deep opacity map) or the splat bias (exact reference) changes. A rebuild of the iso-depth map takes 11 to 12 ms with a directional light and 7 ms with a spot light, and one of the deep opacity map 8 to 12 ms. If the pairs of the light view do not fit in the sort buffers, the buffers grow and the map is rendered again.
+A spot light sees its cone, widened by one degree. A directional light sees the middle of the scene, a square around the 80% of the splats nearest to the center, with a depth range that covers the whole scene. The splats outside the map stay lit. In an enclosed scene, the splats toward a directional light that are farther than twice that radius cast no shadows, because they show the captured sky. The map is rebuilt only when the light or a splat model moves or turns, or when the type of the light, its cone, the method, the layer spacing (deep opacity map) or the splat bias (exact reference) changes. A rebuild of the iso-depth map takes 11 to 12 ms with a directional light and 7 ms with a spot light, and one of the deep opacity map 8 to 12 ms. If the pairs of the light view do not fit in the sort buffers, the buffers grow and the map is rendered again.
 
 **Splat bias.** A surface in the capture is a layer of overlapping splats, and those at the back would be in the shadow of those in front. Before a lookup in either map, a point therefore moves toward the light by a fixed distance. Seen from a spot light over the table, the transmittance falls from 0.9 to 0.1 within 0.08 units (median). For directional lights over the whole garden, the median is 0.3 to 0.9 units, since most of it is vegetation. Without the bias, 38% of the light on the sunny table top is lost to false shadows with the iso-depth map. With 0.06 units it is 4%, with 0.12 units 1%, and on the grass 13% and 5%. The default is 0.1. The shadow of the table on the paving is the same at every bias up to 0.24.
 
@@ -193,7 +199,7 @@ A spot light sees its cone, widened by one degree. A directional light sees the 
 | M, deep opacity map | 32.4 | 27.7 | 23.0 | 46.2 | 38.1 | 39.9 |
 | M, exact at rest | 20.5 | 20.1 | 18.5 | 34.6 | 30.8 | 35.5 |
 
-The quad renderer takes 13 ms with and without all shadows, and 25 to 30 ms with a turning light. The exact reference takes about 0.1 s to compute with a spot light and 0.8 s with a directional light. With 2048x2048 texels, the iso-depth map takes 12 to 16 ms to rebuild and the mean errors over all splats below fall by at most 0.004.
+With the three splat models of the garden (1.5 million splats), a frame takes 25 ms at rest, against 16 ms without them, and 39 to 41 ms while one of them turns. The quad renderer takes 13 ms with and without all shadows, and 25 to 30 ms with a turning light. The exact reference takes about 0.1 s to compute with a spot light and 0.8 s with a directional light. With 2048x2048 texels, the iso-depth map takes 12 to 16 ms to rebuild and the mean errors over all splats below fall by at most 0.004.
 
 **Accuracy.** Mean error of the two maps at the means of the visible splats inside the map, against the exact reference, with the share of splats that are off by more than 0.25. The lookups are per splat (R0), with a splat bias of 0.1.
 
@@ -257,6 +263,14 @@ The two views of the splat map show its 1024x1024 texels in the same square. The
   The structure of the radix sort: one digit histogram per block, stored digit-major, so that a single prefix sum gives each block the output position of each digit; then a scatter.
 - [VkRadixSort](https://github.com/MircoWerner/VkRadixSort), a radix sort in Vulkan and GLSL.
   The scatter ranks each key with per-digit bit masks in shared memory and `bitCount`, as its `multi_radixsort.comp` does. There the digit offsets come from subgroup operations; here they come from the prefix sum.
+
+### Captures
+
+The captures from superspl.at are not in the repository. Each goes in its own folder of `models/splats/` as `scene.ply`: `flower_vase`, `bonsai`, `wolf` and `palazzo`. All are licensed under [CC BY 4.0](http://creativecommons.org/licenses/by/4.0/).
+- "CK Flower Vase" ([SuperSplat](https://superspl.at/scene/841c8f72)) by Nikolaos Patsis.
+- "LEGO Bonsai Tree v1 - Gaussian splat isolated with SAM 3" ([SuperSplat](https://superspl.at/scene/d5f3e59a)) by omar egeh, from the photos of the Mip-NeRF 360 bonsai scene.
+- "Handmade Wolf" ([SuperSplat](https://superspl.at/scene/5a7dcf0b)) by Eric Cornwell.
+- "Palazzo Falson Courtyard" ([SuperSplat](https://superspl.at/scene/84d72944)) by David Fletcher, an environment.
 
 ### Libraries
 

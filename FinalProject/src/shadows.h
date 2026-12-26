@@ -4,7 +4,7 @@
 const int LIGHT_MAP_SIZE = 2048;            // texels on each side of a light map
 const int REFERENCE_MAP_SIZE = 8192;        // the translucent map that the error view compares with
 const int SPLAT_MAP_SIZE = 1024;            // texels on each side of the splat map
-const int SPLAT_REFERENCE_SIZE = 4096;      // texels on each side of the light view of the exact reference
+const int SPLAT_REFERENCE_SIZE = 4096;      // texels on each side of the light views of the exact reference
 const int SPLAT_REFERENCE_STEP = 1 << 16;   // splats that the exact reference computes at a time
 
 // The light maps of the spot or directional light: the depth of the meshes and the transmittance of the splats in front
@@ -27,7 +27,7 @@ LightMaps lightMaps, referenceMaps;         // the maps of the light, and the re
 GLuint    depthValueSampler;                // reads the depth map without the comparison, for the depth view
 
 // The splats seen from the spot or directional light, for the shadows of the splats on each other: an iso-depth map, a deep
-// opacity map or the exact reference. The splats do not move, so it is rebuilt only when the light or a setting changes.
+// opacity map or the exact reference. It is rebuilt only when the light, a splat model or a setting changes.
 struct SplatMap {
     Camera        camera;                   // the view from the light
     cy::Matrix4f  matrix;                   // world space to map coordinates, as in LightMaps
@@ -37,9 +37,8 @@ struct SplatMap {
     GLuint        startFramebuffer = 0, layersFramebuffer = 0;
     GLuint        tileRangeBuffer = 0;      // exact reference: the splats in front of each tile of the light view
     cy::Vec2f     depthRange;               // view depths shown as blue and red in the splat depth view
-    bool          built = false;            // false until the first build, and after a reload of the shaders
-    SceneObject   light;                    // light and options of the last build
-    RenderOptions builtWith;
+    unsigned      version = ~0u;            // splatSceneVersion of the last build
+    RenderOptions builtWith;                // options of the last build
 };
 
 SplatMap splatMap;
@@ -114,11 +113,32 @@ cy::Matrix4f mapMatrix(const Camera& camera) {
     return cy::Matrix4f::Translation(cy::Vec3f(0.5f, 0.5f, 0.5f)) * cy::Matrix4f::Scale(0.5f) * camera.projection * camera.view;
 }
 
+// Camera of a spot or directional light that sees a sphere, everything that can shadow it, and a distance behind it. A spot
+// light takes the narrower of its own cone, which holds every lit point, and the cone around the sphere.
+Camera lightCamera(const SceneObject& light, cy::Vec3f center, float radius, float behind, int size, cy::Vec3f sceneCenter,
+                   float sceneExtent) {
+    cy::Vec3f direction = -light.rotation.Column(2), up = light.rotation.Column(1);
+    if (light.type == OBJECT_SPOT_LIGHT) {
+        float distance = (center - light.position).Length();
+        cy::Vec3f target = light.position + direction;
+        float fovY = 2 * (light.cone + 1) * PI / 180;
+        if (distance > 1.01f * radius && 2 * std::asin(1.01f * radius / distance) < fovY) {
+            target = center;
+            fovY = 2 * std::asin(1.01f * radius / distance);
+            if (std::abs(up % (center - light.position)) > 0.99f * distance) up = light.rotation.Column(0);
+        }
+        return perspectiveCamera(light.position, target, up, fovY, size, size, distance + radius + behind, 0.01f * (distance + radius));
+    }
+    float toLight = std::max(radius, (center - sceneCenter) % direction + sceneExtent);   // reaches the scene bounds
+    float away = radius + behind;
+    return orthographicCamera(center - direction * (0.5f * (toLight - away)), direction, up, 1.01f * radius,
+                              0.5f * (toLight + away), size, size);
+}
+
 // Fits the camera of the light to the meshes with a small margin and finds their map depths. The maps hold their
 // shadows and the shadows of the splats on them. Returns false when there is no spot or directional light, or no mesh.
 bool fitLightCamera(LightMaps& maps, cy::Vec3f sceneCenter, float sceneExtent) {
-    Camera& camera = maps.camera;
-    int size = maps.size, light = lightIndex();
+    int light = lightIndex();
     if (light < 0 || objects[light].type == OBJECT_POINT_LIGHT) return false;
     cy::Vec3f center(0, 0, 0);              // bounding sphere of the meshes, around the mean of their centers
     float radius = 0;
@@ -130,25 +150,8 @@ bool fitLightCamera(LightMaps& maps, cy::Vec3f sceneCenter, float sceneExtent) {
     for (const SceneObject& object : objects)
         if (object.type == OBJECT_MESH) radius = std::max(radius, (object.position - center).Length() + std::sqrt(3.0f) * object.size);
 
-    const SceneObject& source = objects[light];
-    cy::Vec3f direction = -source.rotation.Column(2), up = source.rotation.Column(1);
-    if (source.type == OBJECT_SPOT_LIGHT) {
-        // the narrower of two cones: the spot, which holds every lit point, and the bounding sphere seen from the light,
-        // which holds every point that a mesh can shadow
-        float distance = (center - source.position).Length(), zFar = distance + radius;
-        cy::Vec3f target = source.position + direction;
-        float fovY = 2 * (source.cone + 1) * PI / 180;
-        if (distance > 1.01f * radius && 2 * std::asin(1.01f * radius / distance) < fovY) {
-            target = center;
-            fovY = 2 * std::asin(1.01f * radius / distance);
-            if (std::abs(up % (center - source.position)) > 0.99f * distance) up = source.rotation.Column(0);
-        }
-        camera = perspectiveCamera(source.position, target, up, fovY, size, size, zFar, 0.01f * zFar);
-    } else {
-        float toLight = std::max(radius, (center - sceneCenter) % direction + sceneExtent);   // reaches the scene bounds
-        camera = orthographicCamera(center - direction * (0.5f * (toLight - radius)), direction, up, 1.01f * radius,
-                                    0.5f * (toLight + radius), size, size);
-    }
+    maps.camera = lightCamera(objects[light], center, radius, 0, maps.size, sceneCenter, sceneExtent);
+    const Camera& camera = maps.camera;
     float depth = -(camera.view * cy::Vec4f(center, 1.0f)).z;          // view depth of the center of the sphere
     for (int k = 0; k < 2; k++) {
         cy::Vec4f clip = camera.projection * cy::Vec4f(0, 0, -std::max(depth + (k ? radius : -radius), camera.zNear), 1);
@@ -276,22 +279,46 @@ void drawDeepOpacityMap(float layerSpacing) {
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);     // the camera preprocess rewrites the records that the quads read
 }
 
-// Computes the exact reference from the splats sorted in the light view, a part of the splats at a time. Windows resets the
-// GPU when one piece of work takes longer than two seconds.
-void traceSplatLight(float splatBias) {
-    const Camera& camera = splatMap.camera;
-    referenceProgram["splatCount"] = (GLuint)splatCount;
+// Computes the exact reference for the splats from first to end, from the splats sorted in a view of the light. It takes
+// small steps, because Windows resets the GPU when one piece of work takes longer than two seconds.
+void traceSplatLight(const Camera& camera, int first, int end, float splatBias, bool lightOutside) {
+    const int size = SPLAT_REFERENCE_SIZE;
+    referenceProgram["splatCount"] = (GLuint)end;
+    referenceProgram["lightOutside"] = (int)lightOutside;
     referenceProgram["view"] = camera.view;
     referenceProgram["eye"] = eyeOf(camera);
     referenceProgram["orthographic"] = (int)camera.orthographic;
-    referenceProgram["viewport"].Set(SPLAT_REFERENCE_SIZE, SPLAT_REFERENCE_SIZE);
-    referenceProgram["tilesX"] = (int)groups(SPLAT_REFERENCE_SIZE, TILE_SIZE);
+    referenceProgram["viewport"].Set(size, size);
+    referenceProgram["tilesX"] = (int)groups(size, TILE_SIZE);
     referenceProgram["focal"] = camera.focal;
     referenceProgram["splatBias"] = splatBias;
-    for (int first = 0; first < splatCount; first += SPLAT_REFERENCE_STEP) {
+    for (; first < end; first += SPLAT_REFERENCE_STEP) {
         referenceProgram["firstSplat"] = (GLuint)first;
         dispatch(referenceProgram, groups(SPLAT_REFERENCE_STEP, 64));
         glFinish();
+    }
+}
+
+// Computes the exact reference. The view of the scene gives the environment without the splat models, whose many small splats
+// would share a few tiles. A closer view of each model then gives the model, and the environment that the model can shadow.
+void traceScene(const RenderOptions& footprints, float splatBias, cy::Vec3f sceneCenter, float sceneExtent) {
+    const int size = SPLAT_REFERENCE_SIZE;
+    GLuint pairs[2];
+    uploadSplatModels(false);
+    do sortSplats(splatMap.camera, size, size, splatMap.tileRangeBuffer, footprints); while (fitSortBuffers(pairs));
+    traceSplatLight(splatMap.camera, 0, environmentSplats, splatBias, true);
+    uploadSplatModels(true);
+    int first = environmentSplats;
+    for (int k = 0; k < (int)splatModels.size(); k++) {
+        int i = splatObjectIndex(k), end = splatModels[k].end;
+        if (i >= 0) {
+            float radius = splatModels[k].halfSize.Length() * objects[i].size;
+            Camera camera = lightCamera(objects[lightIndex()], objects[i].position, radius, 2 * sceneExtent, size, sceneCenter, sceneExtent);
+            do sortSplats(camera, size, size, splatMap.tileRangeBuffer, footprints); while (fitSortBuffers(pairs));
+            traceSplatLight(camera, 0, environmentSplats, splatBias, false);
+            traceSplatLight(camera, first, end, splatBias * objects[i].size, true);
+        }
+        first = end;
     }
 }
 
@@ -302,13 +329,12 @@ bool sameSplatSettings(const RenderOptions& a, const RenderOptions& b) {
            (a.splatMethod != SPLATS_REFERENCE || a.splatBias == b.splatBias);
 }
 
-// Rebuilds the splat map if the light or a setting of the map has changed since the last build. A spot light sees its cone.
-// A directional light sees the middle of the scene, with 80% of the splats. Call it every frame with L on.
+// Rebuilds the splat map if the light, a splat model or a setting has changed since the last build. A spot light sees its
+// cone. A directional light sees the middle of the scene, with 80% of the splats. Call it every frame with L on.
 void updateSplatMap(const RenderOptions& options, cy::Vec3f sceneCenter, float sceneRadius, float sceneExtent) {
     const SceneObject& light = objects[lightIndex()];
-    if (splatMap.built && sameObject(splatMap.light, light) && sameSplatSettings(splatMap.builtWith, options)) return;
-    splatMap.built = true;
-    splatMap.light = light;
+    if (splatMap.version == splatSceneVersion && sameSplatSettings(splatMap.builtWith, options)) return;
+    splatMap.version = splatSceneVersion;
     splatMap.builtWith = options;
     int size = options.splatMethod == SPLATS_REFERENCE ? SPLAT_REFERENCE_SIZE : SPLAT_MAP_SIZE;
     cy::Vec3f direction = -light.rotation.Column(2), up = light.rotation.Column(1);
@@ -337,8 +363,7 @@ void updateSplatMap(const RenderOptions& options, cy::Vec3f sceneCenter, float s
         projectSplats(splatMap.camera, size, size, footprints);     // one pair per splat always fits
         drawDeepOpacityMap(options.layerSpacing);
     } else {
-        do sortSplats(splatMap.camera, size, size, splatMap.tileRangeBuffer, footprints); while (fitSortBuffers(pairs));
-        traceSplatLight(options.splatBias);
+        traceScene(footprints, options.splatBias, sceneCenter, sceneExtent);
     }
     endPass();
 }
@@ -352,7 +377,7 @@ void uploadLights(const RenderOptions& options) {
         lights.lightBias = options.shadowBias / lightMaps.camera.focal;     // a texel spans w / focal world units
         std::copy(lightMaps.matrix.cell, lightMaps.matrix.cell + 16, lights.lightMapMatrix);
     }
-    if (splatMap.built) {
+    if (splatMap.version != ~0u) {
         cy::Vec4f depth = -splatMap.camera.view.GetRow(2);
         lights.splatBias = options.splatBias;
         lights.layerSpacing = options.layerSpacing;
