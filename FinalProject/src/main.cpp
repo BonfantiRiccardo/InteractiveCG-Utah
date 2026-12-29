@@ -600,6 +600,7 @@ int main(int argc, char** argv) {
     SplatData splats;
     if (!loadPly(modelFile, splats)) return 1;
     estimateFrame(splats);
+    for (const EnvironmentUp& e : ENVIRONMENT_UPS) if (splatModelName(modelFile) == e.name) splats.up = e.up.GetNormalized();
     environmentSplats = splats.count;
     environmentMip = splats.mip;
     if (argc < 2) for (const SplatFile& model : SPLAT_FILES) addSplatModel(splats, model.name, model.file);

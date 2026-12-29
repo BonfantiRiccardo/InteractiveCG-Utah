@@ -44,6 +44,10 @@ const std::vector<SplatFile> SPLAT_FILES = { { "flower vase", "../models/splats/
                                              { "LEGO bonsai", "../models/splats/bonsai/scene.ply" },
                                              { "wolf", "../models/splats/wolf/scene.ply" } };
 
+// Up directions of the enclosed environments that do not have -y up, by the name of their folder.
+struct EnvironmentUp { const char* name; cy::Vec3f up; };
+const std::vector<EnvironmentUp> ENVIRONMENT_UPS = { { "drjohnson", cy::Vec3f(0.843f, -0.005f, -0.538f) } };
+
 // A splat model that can stand in the scene as an object, once. Its splats follow those of the environment in the buffers.
 struct SplatModel {
     std::string  name;
